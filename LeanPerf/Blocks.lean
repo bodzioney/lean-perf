@@ -108,11 +108,16 @@ private def isPropGoal (map : FileMap) (r : Run) : IO Bool := do
       isProp (← instantiateMVars decl.type)
   catch _ => return false
 
-/-- Closers for the proofs in one info tree, each one step in place of several. A closer may cost
-    twice the steps it replaces and `perStep` raw heartbeats more for each step it saves: automation
-    that searches is slower than the steps it finds. Of the closers that work, the cheapest. `suffixes` is the
-    number of final steps tried as a group besides each whole sequence. -/
-def edits (input : String) (map : FileMap) (tree : InfoTree) (perStep : Nat := 100000)
+/-- What a replay may cost, given what the steps it replaces cost: as much and 2% more. The pass
+    then checks the whole command, which must elaborate no more slowly than before
+    (`Combine.check`), so a slightly slower replay only spares a failing candidate. -/
+private def slack (base : Nat) : Nat := base + base / 50 + 1000
+
+/-- Closers for the proofs in one info tree, each one step in place of several. A closer may cost no
+    more than the steps it replaces (`slack`): automation that searches for what the steps spell out
+    is often slower. Of the closers that work, the cheapest. `suffixes` is the number of final steps
+    tried as a group besides each whole sequence. -/
+def edits (input : String) (map : FileMap) (tree : InfoTree)
     (suffixes : Nat := 3) (spent : Nat := 0) : IO (Array Edit) := do
   let runs := runsByRange tree
   -- Outer sequences first: a closer for a whole block makes its inner blocks moot.
@@ -182,7 +187,7 @@ def edits (input : String) (map : FileMap) (tree : InfoTree) (perStep : Nat := 1
         let mut ok := true
         let mut cost := 0
         for (s, base) in sites.zip bases do
-          let budget := 2 * base + perStep * fewer
+          let budget := slack base
           let some run ← Replay.run s.ci map s.mctx s.goal stx budget | ok := false; break
           unless run.goals.isEmpty do ok := false; break
           cost := cost + run.heartbeats
@@ -201,7 +206,8 @@ def edits (input : String) (map : FileMap) (tree : InfoTree) (perStep : Nat := 1
           let lineStart := map.ofPosition { map.toPosition p with column := 0 }
           let width := (String.Pos.Raw.extract input lineStart p).length + 1 + c.length
           if kw == "by" && p != r.start && width ≤ 100 then return (p, " " ++ c) else return (r.start, c)
-        out := out.push { rule := "shorterBlock", range := ⟨start, r.stop⟩, newText,
+        out := out.push { rule := "shorterBlock", range := ⟨start, r.stop⟩, newText
+                          saved := ((bases.foldl (· + ·) 0 : Nat) : Int) - cost
                           message := s!"`{c}` closes the goal of these {had} steps: " ++
                             s!"{bases.foldl (· + ·) 0 / 1000} → {cost / 1000} heartbeats" }
         taken := taken.push r
@@ -209,10 +215,10 @@ def edits (input : String) (map : FileMap) (tree : InfoTree) (perStep : Nat := 1
   return out
 
 /-- Steps that the rest of their sequence does without: with the step deleted, the remaining
-    steps still close the goal where the sequence starts, at most twice as slowly plus `perByte`
-    raw heartbeats for each byte saved. Steps are tried from the first, and each deletion is kept
-    for the steps after it. A step is deleted only with the whole lines it takes. -/
-def unneededSteps (input : String) (map : FileMap) (tree : InfoTree) (perByte : Nat := 5000)
+    steps still close the goal where the sequence starts, no more slowly (`slack`). Steps are tried
+    from the first, and each deletion is kept for the steps after it. A step is deleted only with the
+    whole lines it takes. -/
+def unneededSteps (input : String) (map : FileMap) (tree : InfoTree)
     (maxSteps : Nat := 24) (spent : Nat := 0) : IO (Array Edit) := do
   let runs := runsByRange tree
   let mut out : Array Edit := #[]
@@ -243,7 +249,7 @@ def unneededSteps (input : String) (map : FileMap) (tree : InfoTree) (perByte : 
       let candidate := build (kept.filter (· != i))
       let mut ok := true
       for (s, base) in sites.zip bases do
-        let some run ← Replay.run s.ci map s.mctx s.goal candidate (2 * base + perByte * saved) | ok := false; break
+        let some run ← Replay.run s.ci map s.mctx s.goal candidate (slack base) | ok := false; break
         unless run.goals.isEmpty do ok := false; break
       if ok then
         kept := kept.filter (· != i)
@@ -325,11 +331,11 @@ private def defaultProposer : IO (Option String) := do
     proves a proposition, a window of two single-line steps, and of three where two give nothing,
     is tried against `pairCandidates` (for two) and the proposer's candidates, such as the dictionary
     of learned rules. A candidate must have fewer steps than the window (`Steps.count`), and is kept
-    when the sequence with it in place of the window still closes every goal it closed, at most
-    twice as slowly plus `perStep` raw heartbeats for each step saved; of those, the cheapest. Any
+    when the sequence with it in place of the window still closes every goal it closed, no more
+    slowly (`slack`); of those, the cheapest. Any
     proof will do, so the goals between steps may differ. After a contraction the window steps back
     one, so a run of steps can shrink to one. -/
-def contractPairs (input : String) (map : FileMap) (tree : InfoTree) (perStep : Nat := 100000)
+def contractPairs (input : String) (map : FileMap) (tree : InfoTree)
     (maxSteps : Nat := 24) (maxChecks : Nat := 40) (statement := "") (width := 100) (spent : Nat := 0) :
     IO (Array Edit) := do
   let runs := runsByRange tree
@@ -376,6 +382,9 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree) (perStep : 
     let some s0 := sites[0]? | continue
     let mut i := 0
     let mut checks := 0
+    -- What the sequence costs as it stands, and what each step saved by its contractions.
+    let mut last : Nat := bases.foldl (· + ·) 0
+    let mut savedOf : Array Int := cur.map fun _ => 0
     while i + 1 < cur.size && checks < maxChecks do
       let (_, _, ra, _, ga) := cur[i]!
       let prefixChanged := (cur.extract 0 i).any (·.2.2.2.1)
@@ -425,14 +434,14 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree) (perStep : 
           trace s!"    candidate {c.take 80}"
           if let some g := ga then
             if !prefixChanged then
-              let budget := 2 * bases.foldl max 0 + perStep * fewer
+              let budget := slack (bases.foldl max 0)
               match ← Replay.run g.ci map g.mctx g.goal (build (#[stx] ++ after)) budget with
               | some run => unless run.goals.isEmpty do works := false
               | none => works := false
           unless works do continue
           let mut cost := 0
           for (s, base) in sites.zip bases do
-            let budget := 2 * base + perStep * fewer
+            let budget := slack base
             let some run ← Replay.run s.ci map s.mctx s.goal candidate budget | works := false; break
             unless run.goals.isEmpty do works := false; break
             cost := cost + run.heartbeats
@@ -441,20 +450,25 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree) (perStep : 
             | some (_, b, k) =>
               if cost < k || (cost == k && c.utf8ByteSize < b.utf8ByteSize) then found := some (stx, c, cost)
             | none => found := some (stx, c, cost)
-        if let some (stx, c, _) := found then
-          -- Accepted contractions are training data for the dictionary and the model.
+        if let some (stx, c, cost) := found then
+          -- Accepted contractions are training data for the rules and the model, with what the
+          -- sequence cost before and after, in raw heartbeats.
           if let some log ← IO.getEnv "LEANPERF_PAIR_LOG" then
             let h ← IO.FS.Handle.mk log .append
             h.putStrLn (Json.mkObj [("source", "leanperf"), ("statement", statement),
-              ("previous", toJson previous), ("goal", goal), ("steps", toJson texts), ("merged", c)]).compress
+              ("previous", toJson previous), ("goal", goal), ("steps", toJson texts), ("merged", c),
+              ("before", last), ("after", cost)]).compress
+          let sv := (savedOf.extract i (i + k)).foldl (· + ·) 0 + ((last : Int) - cost)
+          savedOf := (savedOf.extract 0 i).push sv ++ savedOf.extract (i + k) savedOf.size
+          last := cost
           cur := (cur.extract 0 i).push (stx, c, span, true, ga) ++ cur.extract (i + k) cur.size
           merged := true
       -- After a contraction the step before may merge with the new one.
       if !merged then i := i + 1
       else if i > 0 then i := i - 1
-    for (_, t, r, changed, _) in cur do
+    for ((_, t, r, changed, _), sv) in cur.zip savedOf do
       if changed then
-        out := out.push { rule := "contractPair", range := r, newText := t,
+        out := out.push { rule := "contractPair", range := r, newText := t, saved := sv,
                           message := s!"One step does the work of these: {t}" }
   return out
 

@@ -643,6 +643,8 @@ structure Finding where
   edit : Option Lsp.TextEdit
   /-- The steps the edit takes out, or 1000 for each declaration (`Steps.worth`). -/
   gain : Nat := 0
+  /-- The raw heartbeats it saves, where its lint measured them. -/
+  saved : Int := 0
   deriving ToJson, FromJson
 
 structure Report where
@@ -651,6 +653,7 @@ structure Report where
   elabErrors : Nat := 0
   steps : Option Nat := none
   decls : Option Nat := none
+  heartbeats : Option Nat := none
   deriving ToJson, FromJson
 
 def message (decl : Name) (m : Match) (visible : Bool) : String :=
@@ -805,8 +808,9 @@ private def worker (context : IO.Ref (Option Context)) (dir : FilePath) (query :
       | some "layout" => layout
       | some "propose" => proposer.isSome
       | _ => false
-    let r ← Tactics.analyze base job.mod job.source.toString input opts on minSaving
-      (shorter := (req.getObjValAs? Bool "shorter").toOption.getD false)
+    let shorter := (req.getObjValAs? Bool "shorter").toOption.getD false
+    let r ← Tactics.analyze base job.mod job.source.toString input opts on minSaving (shorter := shorter)
+      (bytes := shorter && !compress)
       (compression := compression) (proposer := proposer)
       (external := (req.getObjValAs? (Array String) "external").toOption.getD #[])
       (instances := ← if compress && enabled "unusedInstance" then do
@@ -817,9 +821,10 @@ private def worker (context : IO.Ref (Option Context)) (dir : FilePath) (query :
     let findings := r.edits.map fun e =>
       let range := map.utf8RangeToLspRange e.range
       { rule := e.rule, message := e.message, lemma := "", range, edit := some { range, newText := e.newText }
-        gain := e.gain : Finding }
+        gain := e.gain, saved := e.saved : Finding }
     IO.FS.writeFile (dir / "result.json")
-      (toJson ({ findings, elabErrors := r.errors.size, steps := some r.steps, decls := some r.decls } : Report)).compress
+      (toJson ({ findings, elabErrors := r.errors.size, steps := some r.steps, decls := some r.decls,
+                 heartbeats := some r.heartbeats } : Report)).compress
     for e in r.errors do IO.eprintln s!"{job.source}: {e}"
     return
   let (env, res) ← elabSource base job.mod job.source.toString input opts (full := checking)

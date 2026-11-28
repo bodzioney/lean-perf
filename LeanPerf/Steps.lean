@@ -70,8 +70,16 @@ def removed (input : String) (cmd : Syntax) (pctx : Parser.ParserModuleContext) 
       | some n => (count kinds cmd : Int) - n
       | none => 0
 
-/-- What an edit is worth: each declaration it removes outranks any number of steps, each step any
-    number of bytes. An edit is worth making when this is positive. -/
-def worth (gain : Nat) (bytesSaved : Int) : Int := (gain : Int) * 1000000 + bytesSaved
+/-- Heartbeats saved below this count as a tie: a few thousand allocations are no faster build. -/
+def heartbeatFloor : Int := 100000
+
+/-- What an edit is worth, in the order of LeanPerf's goal: the heartbeats it saves (in units of
+    `heartbeatFloor`) outrank the declarations and steps it removes (`gain`, a declaration counting
+    1000), which outrank bytes. An edit is worth making when this is positive, so one that makes
+    elaboration slower is not, whatever else it saves. -/
+def worth (saved : Int) (gain : Nat) (bytesSaved : Int) : Int :=
+  -- Rounding toward zero, a slowdown under the floor is a tie too; `Combine.check` then holds the
+  -- whole command to its original cost.
+  (saved.tdiv heartbeatFloor) * 1000000000000 + (gain : Int) * 1000000 + bytesSaved
 
 end LeanPerf.Steps

@@ -26,6 +26,9 @@ structure Edit where
   /-- The steps the edit takes out of its command, or 1000 for each declaration it removes
       (`Steps.worth`). -/
   gain : Nat := 0
+  /-- The raw heartbeats the edit saves where its lint measured them, by replaying the steps it
+      replaces and the steps that replace them; 0 where it did not. -/
+  saved : Int := 0
   deriving Inhabited
 
 /-- The most valuable set of pairwise disjoint intervals among `order`, which lists them by where they

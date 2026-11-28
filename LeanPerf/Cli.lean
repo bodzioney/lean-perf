@@ -44,13 +44,16 @@ structure Finding where
   edit : Option Lsp.TextEdit := none
   /-- The steps the edit takes out, or 1000 for each declaration (`Steps.worth`). -/
   gain : Nat := 0
+  /-- The raw heartbeats it saves, where its lint measured them. -/
+  saved : Int := 0
   deriving ToJson, FromJson, Inhabited
 
 structure Analysis where
   findings : Array Finding := #[]
   skipped : Nat := 0
-  /-- The tactic steps and declarations of the file as it was read, when the pass counted them. -/
-  steps : Option (Nat × Nat) := none
+  /-- The tactic steps, declarations and raw heartbeats of the file as it was read, when the pass
+      counted them. -/
+  steps : Option (Nat × Nat × Nat) := none
 
 /-- A pass: analyze a file (optionally unsaved text), check a candidate text, and shut down. -/
 structure Analyzer where
@@ -206,7 +209,7 @@ def elaboratedAnalyzer (root : FilePath) (paths : Array FilePath) (general := tr
         throw <| IO.userError "tactic analysis could not elaborate the original module"
       let findings ← IO.ofExcept (r.getObjValAs? (Array Finding) "findings")
       let steps := match r.getObjValAs? Nat "steps", r.getObjValAs? Nat "decls" with
-        | .ok s, .ok d => some (s, d)
+        | .ok s, .ok d => some (s, d, (r.getObjValAs? Nat "heartbeats").toOption.getD 0)
         | _, _ => none
       return { findings, skipped := (r.getObjValAs? Nat "skippedCommands").toOption.getD 0, steps }
     check := fun path text => do
@@ -265,12 +268,13 @@ private structure SourceEdit where
   stop : String.Pos.Raw
   text : String
   gain : Nat := 0
+  saved : Int := 0
   deriving Inhabited
 
-/-- What the edit is worth: the steps and declarations it takes out, then the UTF-8 bytes after
-    newline conversion. -/
+/-- What the edit is worth: the heartbeats it saves, the steps and declarations it takes out, then
+    the UTF-8 bytes after newline conversion (`Steps.worth`). -/
 private def SourceEdit.saving (e : SourceEdit) : Int :=
-  Steps.worth e.gain ((e.stop.byteIdx - e.start.byteIdx : Int) - e.text.utf8ByteSize)
+  Steps.worth e.saved e.gain ((e.stop.byteIdx - e.start.byteIdx : Int) - e.text.utf8ByteSize)
 
 /-- The disjoint edits worth the most together. Combining disjoint edits inside a proof can be worth
     more than replacing the entire proof. -/
@@ -289,7 +293,7 @@ def rewrite (text : String) (fs : Array Finding) (shorter := false) : String × 
     let span := map.lspRangeToUtf8Range e.range
     let crlf := (lines[e.range.start.line]?.getD "").endsWith "\r"
     let new := if crlf then "\r\n".intercalate (e.newText.splitOn "\n") else e.newText
-    return { start := span.start, stop := span.stop, text := new, gain := f.gain : SourceEdit }
+    return { start := span.start, stop := span.stop, text := new, gain := f.gain, saved := f.saved : SourceEdit }
   let edits := if shorter then smallestSource edits else edits
   let mut out := ""
   let mut cursor : String.Pos.Raw := 0
@@ -447,6 +451,8 @@ structure Args where
   speed := false
   compress := false
   cosmetic := false
+  /-- `--count`: elaborate and count, with no lint. -/
+  count := false
   /-- With `--stage`, the stages whose proof lints run. -/
   stages : List Lints.Stage := []
   /-- With `--root`, the theorems the project is for: `--unused` deletes every theorem they do not need. -/
@@ -457,7 +463,7 @@ structure Args where
   minSaving : Nat := 1
 
 def usage : String :=
-  "usage: leanperf --golf [--root T,…] [--cosmetic] [--strip-comments] [--keep-unused] [--no-optimize] [--speed] [--rounds N] [--jobs N] paths …\n" ++
+  "usage: leanperf --golf [--root T,…] [--cosmetic] [--strip-comments] [--keep-unused] [--no-optimize] [--rounds N] [--jobs N] paths …\n" ++
   "       leanperf [--lsp] [--rules R,…] [--apply] [--check] [--bench N] [--dedup] " ++
   "[--dedup-pass {auto,syntax,elaborate}] [--tactics] [--compress] [--cosmetic] [--stage S,…] [--unused] [--layout] [--propose CMD] " ++
   "[--min-saving N] [--jobs N] " ++
@@ -466,11 +472,10 @@ def usage : String :=
 A Lean proof linter, batch rewriter and LSP server.
 
   paths            Lean files or directories
-  --golf           every shrinking pass in order, each edit checked: --unused, --dedup, rounds of
-                   --unused and --compress until nothing changes, then --tactics. With
-                   --cosmetic also byte-only edits and --layout, --strip-comments first deletes
-                   comments, --keep-unused keeps theorems nothing uses. --tactics, last, only
-                   takes cheaper tactics that add no bytes: --speed takes them all, --no-optimize none
+  --golf           the pipeline, each edit checked and none slower: cut (duplicates, unused theorems,
+                   cuts in proofs) until nothing changes, then rounds of optimize, each followed by
+                   cut. --cosmetic adds byte-only edits and --layout, --strip-comments first
+                   deletes comments, --keep-unused keeps theorems nothing uses, --no-optimize cuts only
   --lsp            serve LSP over stdio
   --list-lints     show the lint names, modes and descriptions
   --rules R,…      enable only these lints within the chosen mode
@@ -487,8 +492,9 @@ A Lean proof linter, batch rewriter and LSP server.
   --compress       take tactic steps and declarations out of proofs, each edit checked; implies
                    --shorter --check. Add --tactics for the lints that make tactics cheaper
   --cosmetic       with --compress, also the lints that only save bytes, such as shorter names
-  --stage S,…      the proof lints of these pipeline stages: cut (delete what is not needed),
-                   compress (fewer steps and declarations), optimize (cheaper tactics)
+  --stage S,…      the proof lints of these pipeline stages: cut (delete what is not needed) and
+                   optimize (rewrite what remains: faster, then fewer steps, then fewer bytes)
+  --count          elaborate the files and report their tactic steps, declarations and heartbeats
   --unused         delete theorems that nothing else in the project mentions, reading only
                    source text; run from the project root
   --root T,…       with --unused or --golf, the theorems the project is for: delete every theorem
@@ -525,15 +531,15 @@ def parseArgs (argv : List String) : Except String Args := do
     | "--shorter" => a := { a with shorter := true }
     | "--tactics" => a := { a with tactics := true, speed := true }
     | "--cosmetic" => a := { a with cosmetic := true }
+    | "--count" => a := { a with count := true, tactics := true }
     | "--root" => let (v, r) ← take; rest := r; a := { a with roots := a.roots ++ (v.splitOn ",").toArray }
     | "--stage" =>
       let (v, r) ← take
       rest := r
       let stages ← (v.splitOn ",").mapM fun
         | "cut" => pure Lints.Stage.cut
-        | "compress" => pure .compress
-        | "optimize" => pure .optimize
-        | x => throw s!"unknown stage {x}: cut, compress or optimize"
+        | "optimize" | "compress" => pure .optimize
+        | x => throw s!"unknown stage {x}: cut or optimize"
       a := { a with stages, tactics := true, shorter := true, check := true, compress := true }
     | "--compress" => a := { a with tactics := true, shorter := true, check := true, compress := true }
     | "--unused" => a := { a with unused := true }
@@ -595,7 +601,8 @@ def parseArgs (argv : List String) : Except String Args := do
     (if a.stages.isEmpty then !(a.compress && !a.speed && (Lints.names "tactics").contains n) else staged n))
   unless (wanted ++ allowed).all available.contains do
     throw s!"available lints in this mode: {", ".intercalate available}"
-  return { a with rules := available.filter fun r => wanted.contains r && !allowed.contains r }
+  let rules := if a.count then [] else available.filter fun r => wanted.contains r && !allowed.contains r
+  return { a with rules }
 
 def label (path : FilePath) : IO String := do
   let cwd := (← IO.currentDir).toString ++ "/"
@@ -610,7 +617,7 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
   let mut failed := 0
   let mut count := 0
   let mut skipped := 0
-  let mut counted : Option (Nat × Nat) := none
+  let mut counted : Option (Nat × Nat × Nat) := none
   let mut pending := #[]
   for path in paths do
     let lbl ← label path
@@ -620,9 +627,9 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
       let r ← an.analyze path (some text)
       let r := { r with findings := r.findings.filter (args.rules.contains ·.rule) }
       skipped := skipped + r.skipped
-      if let some (s, d) := r.steps then
-        let (s0, d0) := counted.getD (0, 0)
-        counted := some (s0 + s, d0 + d)
+      if let some (s, d, h) := r.steps then
+        let (s0, d0, h0) := counted.getD (0, 0, 0)
+        counted := some (s0 + s, d0 + d, h0 + h)
       for f in r.findings do
         if let (some msg, some rg) := (f.message, f.range) then
           IO.eprintln s!"{lbl}:{rg.start.line + 1}:{rg.start.character + 1}: {f.rule}: {msg}"
@@ -651,7 +658,8 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
       for (path, original, new) in pending do
         try save path original new
         catch e => IO.eprintln s!"{← label path}: {e}"; failed := failed + 1
-  if let some (s, d) := counted then IO.eprintln s!"counted: {s} tactic steps, {d} declarations before the edits"
+  if let some (s, d, h) := counted then
+    IO.eprintln s!"counted: {s} tactic steps, {d} declarations, {h / 1000} heartbeats before the edits"
   IO.eprintln s!"{count} edits, {skipped} unparsed commands, {failed} failed files"
   return if failed > 0 then 1 else 0
 
@@ -929,18 +937,18 @@ def runServer (env : Environment) (rules : List String) : IO UInt32 := do
 
 /-! ## Entry point -/
 
-/-- `leanperf --golf PATHS`: the pipeline that shrinks proofs, in three stages. Cut deletes what
-    nothing needs, so that no later pass works on it and more helpers are left with one user to fold
-    into: theorems that nothing uses, then duplicates, which cite the theorem they restate. Compress
-    rewrites proofs in fewer steps and declarations, in rounds with the cuts inside proofs that each
-    rewrite can expose, until a round changes nothing. Optimize makes the remaining steps cheaper.
-    Each pass is this program run again, and writes only edits that Lean has checked. -/
+/-- `leanperf --golf PATHS`: the pipeline that makes proofs build faster, in two stages. Cut deletes
+    what nothing needs, so that no later pass works on it and more helpers are left with one user
+    to fold into: duplicates once, then theorems that nothing uses and the cuts inside proofs, until
+    nothing changes. Optimize rewrites what remains, faster first, then in fewer steps and
+    declarations, then in fewer bytes (`Steps.worth`), and each round of it is followed by cut
+    again, until a round changes nothing. Each pass is this program run again, and writes only
+    edits that Lean has checked, none of which makes a command slower to elaborate. -/
 def golf (argv : List String) : IO UInt32 := do
   let mut cosmetic := false
   let mut strip := false
   let mut unused := true
   let mut optimize := true
-  let mut speed := false
   let mut rounds := 6
   let mut extra : Array String := #[]
   let mut paths : Array String := #[]
@@ -952,7 +960,6 @@ def golf (argv : List String) : IO UInt32 := do
     | "--strip-comments" => strip := true
     | "--keep-unused" => unused := false
     | "--no-optimize" => optimize := false
-    | "--speed" => speed := true
     | "--rounds" | "--jobs" | "--root" =>
       let v :: r := rest | IO.eprintln s!"leanperf: error: {a} needs a value"; return 2
       rest := r
@@ -971,17 +978,17 @@ def golf (argv : List String) : IO UInt32 := do
     if o.exitCode != 0 then
       IO.eprintln s!"{" ".intercalate args.toList}: {(o.stderr.trimAscii.toString.splitOn "\n").getLastD ""}"
     return (n, o.exitCode != 0)
-  -- Steps and declarations, from a pass that only parses.
-  let counts : IO (Option (Nat × Nat)) := do
-    let o ← IO.Process.output { cmd := (← IO.appPath).toString,
-                                args := #["--layout", "--rules", "joinLines"] ++ extra ++ paths }
+  -- Steps, declarations and heartbeats, from a pass that elaborates with no lint.
+  let counts : IO (Option (Nat × Nat × Nat)) := do
+    let o ← IO.Process.output { cmd := (← IO.appPath).toString, args := #["--count"] ++ extra ++ paths }
     let some l := (o.stderr.splitOn "\n").find? (·.startsWith "counted: ") | return none
     match (l.drop 9).toString.splitOn " " with
-    | s :: _ :: _ :: d :: _ => return (s.toNat?.bind fun s => (d.toNat?.map (s, ·)))
+    | s :: _ :: _ :: d :: _ :: h :: _ =>
+      return do return (← s.toNat?, ← d.toNat?, ← h.toNat?)
     | _ => return none
-  let describe (c : Option (Nat × Nat)) (bytes : Nat) : String :=
+  let describe (c : Option (Nat × Nat × Nat)) (bytes : Nat) : String :=
     match c with
-    | some (s, d) => s!"{s} tactic steps, {d} declarations, {bytes} bytes"
+    | some (s, d, h) => s!"{h} heartbeats, {s} tactic steps, {d} declarations, {bytes} bytes"
     | none => s!"{bytes} bytes"
   let before ← counts
   let bytes0 ← size
@@ -990,27 +997,36 @@ def golf (argv : List String) : IO UInt32 := do
     let (n, f) ← pass #["--layout", "--rules", "stripComments,joinLines", "--apply", "--check"]
     failed := failed || f
     IO.println s!"comments: {n} edits, {← size} bytes"
-  -- Cut: what nothing needs goes before anything works on it.
-  let (u, f) ← if unused then pass #["--unused", "--check", "--apply"] else pure (0, false)
-  failed := failed || f
+  -- Cut: duplicates once, then what nothing needs, until nothing changes.
   let (d, f) ← pass #["--dedup", "--check", "--apply"]
   failed := failed || f
-  IO.println s!"cut: {u} unused theorems, {d} duplicates, {← size} bytes"
-  -- Compress, with the cuts inside proofs that each rewrite can expose, until nothing changes.
-  for i in [1:rounds + 1] do
-    let (u, f) ← if unused && i > 1 then pass #["--unused", "--check", "--apply"] else pure (0, false)
+  IO.println s!"cut: {d} duplicates, {← size} bytes"
+  let mut cuts := 0
+  for _ in [:rounds] do
+    let (u, f) ← if unused then pass #["--unused", "--check", "--apply"] else pure (0, false)
     failed := failed || f
-    let (c, f) ← pass (#["--stage", "cut,compress", "--apply"] ++ (if cosmetic then #["--cosmetic"] else #[]))
+    let (c, f) ← pass #["--stage", "cut", "--apply"]
     failed := failed || f
-    let (l, f) ← if cosmetic then pass #["--layout", "--apply", "--check"] else pure (0, false)
-    failed := failed || f
-    IO.println s!"compress round {i}: {c} edits, {u} unused theorems, {l} layout edits, {← size} bytes"
-    if u + c + l == 0 then break
-  -- Optimize: cheaper tactics that add no bytes, unless speed matters more than size.
+    cuts := cuts + 1
+    IO.println s!"cut round {cuts}: {u} unused theorems, {c} cuts in proofs, {← size} bytes"
+    if u + c == 0 then break
+  -- Optimize, each round followed by cut again, until a round changes nothing.
   if optimize then
-    let (n, f) ← pass (if speed then #["--tactics", "--apply", "--check"] else #["--stage", "optimize", "--apply"])
-    failed := failed || f
-    IO.println s!"optimize: {n} edits, {← size} bytes"
+    for i in [1:rounds + 1] do
+      let (o, f) ← pass (#["--stage", "optimize", "--apply"] ++ (if cosmetic then #["--cosmetic"] else #[]))
+      failed := failed || f
+      let (l, f) ← if cosmetic then pass #["--layout", "--apply", "--check"] else pure (0, false)
+      failed := failed || f
+      IO.println s!"optimize round {i}: {o} rewrites, {l} layout edits, {← size} bytes"
+      if o + l == 0 then break
+      for _ in [:rounds] do
+        let (u, f) ← if unused then pass #["--unused", "--check", "--apply"] else pure (0, false)
+        failed := failed || f
+        let (c, f) ← pass #["--stage", "cut", "--apply"]
+        failed := failed || f
+        cuts := cuts + 1
+        IO.println s!"cut round {cuts}: {u} unused theorems, {c} cuts in proofs, {← size} bytes"
+        if u + c == 0 then break
   IO.println s!"end: {describe (← counts) (← size)} (from {describe before bytes0})"
   return if failed then 1 else 0
 
@@ -1019,7 +1035,7 @@ unsafe def run (argv : List String) : IO UInt32 := do
   if argv == ["--list-lints"] then
     for lint in Lints.catalog do
       let stage := match lint.stage with
-        | .cut => "cut" | .compress => "compress" | .optimize => "optimize" | .layout => "layout" | .none => "-"
+        | .cut => "cut" | .optimize => "optimize" | .layout => "layout" | .none => "-"
       IO.println s!"{lint.name}\t{lint.group}\t{stage}{if lint.cosmetic then " (cosmetic)" else ""}\t{lint.description}"
     return 0
   let args ← match parseArgs argv with

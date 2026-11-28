@@ -725,11 +725,14 @@ def shorterBlocks : IO Unit := withFixture fun r => do
   let o ← run #["--compress", "--rules", "shorterBlock", "--apply", path.toString] r
   ok o
   let t ← IO.FS.readFile path
-  for s in ["a + 0 = b := by omega\n", "0 + n = n := by simp\n", "refine ⟨hard, ?_⟩\n  omega\n",
+  -- `omega` would be slower than the two `apply` steps of `tail`, which stay.
+  for s in ["a + 0 = b := by omega\n", "0 + n = n := by simp\n",
+      "refine ⟨hard, ?_⟩\n  apply Nat.le_trans h\n  apply Nat.le_succ\n",
       "(b = a + 0) := by constructor <;> ",
       commented, data, "theorem short : 1 = 1 := by rfl\n"] do
     check (has t s) s!"missing {s.quote}\n{t}"
-  check (!has t "Nat.succ_ne_zero") t
+  -- `omega` is slower than `rw [key]` and `exact Nat.succ_ne_zero n` too.
+  check (has t "  rw [key]\n  exact Nat.succ_ne_zero n\n") t
   ok (← sh "lake" #["env", "lean", path.toString] r)
 
 def shorterSimp : IO Unit := withFixture fun r => do
@@ -930,9 +933,12 @@ def golfTacticPairs : IO Unit := withFixture fun r => do
     "theorem sameLine (a : Nat) : a + 0 = 0 + a := by\n" ++ sameLine ++
     "theorem wide (a b : Nat) (h : a = b) : a + 0 = 0 + b := by\n" ++ wide)
   let o ← run #["--compress", "--rules", "simpaUsing,rwaAt,mergeRw", "--apply", path.toString] r
-  ok o; hasErr o "simpaUsing:"; hasErr o "rwaAt:"; hasErr o "mergeRw:"
+  ok o; hasErr o "rwaAt:"; hasErr o "mergeRw:"
   let t ← IO.FS.readFile path
-  for s in ["  simpa only [Nat.zero_add] using h\n", "  simpa [Nat.zero_add] using h\n", "  simpa using h\n",
+  -- `simpa using h` elaborates more slowly here than `simp at h` and `exact h`, so the two steps
+  -- stay: no rewrite may make a proof slower. `rwa` and one `rw` are faster than their steps.
+  checkNot (has o.err "simpaUsing:") o.err
+  for s in ["  simp only [Nat.zero_add] at h\n  exact h\n", "  simp at h\n  exact h\n",
       "  rwa [Nat.zero_add] at h\n", "  rw [Nat.add_zero, Nat.zero_add, h]\n",
       "  rw [Nat.add_zero, Nat.zero_add] at h\n  exact h.symm\n", different, commented, sameLine, wide] do
     check (has t s) s!"missing {s.quote}\n{t}"
@@ -1103,6 +1109,50 @@ def unneededSteps : IO Unit := withFixture fun r => do
   let t ← IO.FS.readFile path
   -- `a + 0` reduces to `a`, so `exact h` alone closes the goal.
   check (has t "a + 0 = b := by\n  exact h\n" && has t needed) t
+  ok (← sh "lake" #["env", "lean", path.toString] r)
+
+def noOpSteps : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "NoOpSteps.lean"
+  let before := "theorem noOps (a b : Nat) (h : 0 + a = b) : a = b := by\n" ++
+    "  skip\n  try rfl\n  simp only [Nat.zero_add] at h\n  try simp only [Nat.zero_add] at h\n  exact h\n"
+  let after := "theorem noOps (a b : Nat) (h : 0 + a = b) : a = b := by\n" ++
+    "  simp only [Nat.zero_add] at h\n  exact h\n"
+  let kept := "theorem changes (a b : Nat) (h : a = b) (hb : b > 0) : True → a > 0 := by\n" ++
+    "  intro x\n  have hc := hb\n  rw [h]\n  classical\n  exact hc\n" ++
+    "theorem structureAndComments : True := by\n" ++
+    "  (\n    skip\n  )\n  skip <;> skip\n  skip -- keep this comment\n  exact True.intro\n"
+  IO.FS.writeFile path (before ++ kept)
+  let o ← run #["--compress", "--rules", "noOpStep", "--apply", path.toString] r
+  ok o; hasErr o "noOpStep:"
+  let t ← IO.FS.readFile path
+  check (t == after ++ kept) t
+  ok (← sh "lake" #["env", "lean", path.toString] r)
+
+def duplicateHaves : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "DuplicateHaves.lean"
+  let typed := "theorem typed (P : Prop) (h₀ : P) : P ∧ P := by\n"
+  let inferred := "theorem inferred (a b : Nat) (h : a = b) : b = a := by\n"
+  let escaped := "theorem escaped («by» : True) : True := by\n"
+  let sameName := "theorem sameName (h : True) : True := by\n"
+  let kept := "theorem shadowed (h₀ : True) : Nat → True := by\n" ++
+    "  have dup : True := True.intro\n  intro h₀\n  exact dup\n" ++
+    "theorem interveningBinder (h₀ : True) : True := by\n" ++
+    "  have dup : True := True.intro\n  have f : True → True := fun h₀ => h₀\n  exact dup\n" ++
+    "theorem inaccessible : True → True := by\n" ++
+    "  intro _\n  have dup : True := True.intro\n  exact dup\n" ++
+    "def SameTrue : Prop := True\n" ++
+    "theorem distinctType (h : True) : SameTrue := by\n  have x : SameTrue := h\n  exact x\n" ++
+    "theorem needsDuplicate (h : True) : True := by\n" ++
+    "  have dup : True := True.intro\n  clear h\n  assumption\n"
+  IO.FS.writeFile path (typed ++ "  have dup : P := h₀\n  refine ⟨dup, ?_⟩\n" ++
+    "  exact (fun dup : P => dup) dup\n" ++ inferred ++ "  have dup := h\n  exact dup.symm\n" ++
+    escaped ++ "  have dup := «by»\n  exact dup\n" ++ sameName ++ "  have h := h\n  exact h\n" ++ kept)
+  let o ← run #["--compress", "--rules", "duplicateHave", "--apply", path.toString] r
+  ok o; hasErr o "duplicateHave:"
+  check (count o.err "duplicateHave:" == 4) o.err
+  let t ← IO.FS.readFile path
+  check (t == typed ++ "  refine ⟨h₀, ?_⟩\n  exact (fun dup : P => dup) h₀\n" ++
+    inferred ++ "  exact h.symm\n" ++ escaped ++ "  exact «by»\n" ++ sameName ++ "  exact h\n" ++ kept) t
   ok (← sh "lake" #["env", "lean", path.toString] r)
 
 /-- Mathlib's `lemma` is a separate command whose macro expands to `theorem`. -/
@@ -1290,6 +1340,7 @@ def tests : List (String × IO Unit) := [
   ("maximum nonoverlapping savings", overlappingSavings), ("signature compression", signatureCompression),
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),
+  ("no-op tactic steps", noOpSteps), ("duplicate local hypotheses", duplicateHaves),
   ("redundant proof steps", redundantSteps), ("simp erasures", simpErasures), ("shorter blocks", shorterBlocks), ("shorter simp", shorterSimp), ("unneeded steps", unneededSteps), ("redundant ascriptions", redundantAscriptions), ("joined lines", joinedLines), ("stripped comments", strippedComments), ("golf rules", golfRules), ("golf obtain projection", golfObtainProjection), ("golf term compile", golfTermCompile), ("golf tactic pairs", golfTacticPairs), ("folded helpers", foldedHelpers), ("wrapped suggestions", wrappedSuggestions), ("contracted pairs", contractedPairs), ("contracted triples", contractedTriples), ("shortened names", shortenedNames), ("proposed rewrites", proposedRewrites), ("proposed groups", proposedGroups), ("lemma declarations", lemmaDeclarations),
   ("unused theorems", unusedTheorems), ("unused theorems for a root", rootedTheorems), ("unused theorems by namespace", unusedNamespaces), ("unused instance arguments", unusedInstances),
   ("type matching with dependent and unused arguments", matchingTypes), ("select named lints", lintSelection),

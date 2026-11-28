@@ -9,7 +9,7 @@ Run it from the Lean project's root, with its dependencies built.
 1. Windows: the two- and three-step windows of the modules (pairdump.py).
 2. Proposals: the current dictionary, the local model when one serves (scripts/pair-local), and with
    --codex, Codex on CALLS batches of 40 windows (pair-batch.py).
-3. Checks: `leanperf --stage cut,compress --rules contractPair` tries every proposal in preview, and
+3. Checks: `leanperf --stage optimize --rules contractPair` tries every proposal in preview, and
    logs each contraction that Lean accepts. Nothing in the project changes.
 4. Rules: the accepted contractions join data/rule-examples.jsonl, and templates.py relearns
    data/contractions.jsonl from all the examples.
@@ -62,7 +62,7 @@ def main():
                         str(a.codex)], check=True)
         env.update(LEANPERF_PAIR_NEXT=os.path.join(ROOT, "scripts", "pair-table"), LEANPERF_PAIR_TABLE=table)
     leanperf = os.environ.get("LEANPERF", os.path.join(ROOT, ".lake", "build", "bin", "leanperf"))
-    r = subprocess.run([leanperf, "--stage", "cut,compress", "--rules", "contractPair", "--jobs", str(a.jobs)]
+    r = subprocess.run([leanperf, "--stage", "optimize", "--rules", "contractPair", "--jobs", str(a.jobs)]
                        + files, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     summary = [l for l in r.stderr.splitlines() if l.endswith("failed files")]
     print(f"checks: {summary[-1] if summary else r.stderr.strip()[-300:]}")

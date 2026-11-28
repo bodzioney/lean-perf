@@ -4,12 +4,22 @@ LeanPerf finds duplicate theorems, replaces expensive tactics, and shortens proo
 
 The default scan reads Lean files. The parser loads its own grammar and the pinned Lean toolchain. Project imports, tactics, macros, `#eval` commands and the project's Lake configuration are never executed by the scan.
 
+## Goal
+
+LeanPerf exists to make Lean proofs build faster. Every rewrite it makes keeps the theorem statements, and among the rewrites that do, it wants, in this order:
+
+1. **The fastest proof.** A rewrite must not make the build slower, as measured by elaboration heartbeats.
+2. **Then the fewest tactics.** Fewer steps and declarations are usually faster, but not always: `apply f` followed by `exact h` is two steps and `grind` is one, yet `grind` searches for what the two steps spell out. So fewer steps never outrank speed.
+3. **Then the fewest bytes.**
+
+The work runs as a pipeline. Cut deletes what is not needed, repeated until nothing changes: dead code, vacuous statements and tautologies, tactics that do nothing, and duplicates. Then compress and optimize rewrite what remains in fewer and cheaper steps.
+
 ## Getting started
 
 Install Elan with the toolchain in `lean-toolchain` (Lean 4.37.0-rc1) and run `lake build` in this repository. This builds `leanperf`, one native executable for the command line, the language server and the elaborated passes. Nothing else is required. From the project you want to lint, run the following commands, adjusting the checkout path as needed.
 
 ```sh
-# Shrink a directory's proofs: cut, compress, optimize, every edit checked (see "The pipeline")
+# Make a directory's proofs build faster: cut, then optimize, every edit checked (see "The pipeline")
 ~/Code/lean-perf/.lake/build/bin/leanperf --golf src/
 
 # Preview a unified diff for a directory
@@ -41,8 +51,9 @@ Run `leanperf --list-lints` to see each lint's name, mode and purpose. Pick the 
 | Find likely restatements before building dependencies | `--dedup-pass syntax` | `syntacticDuplicate` |
 | Find restatements and more general theorems | `--dedup-pass elaborate` | `duplicate`, `specialCase` |
 | Reduce tactic search | `--tactics` | `fasterTactic`, `unneededOption`, `unneededSeal` |
-| Shrink everything: cut, compress, optimize | `--golf [--root T,…]` | every pass that follows, in turn |
-| Run the proof lints of some pipeline stages | `--stage cut,compress,optimize` | the lints of those stages |
+| Make proofs build faster: cut, then optimize | `--golf [--root T,…]` | every pass that follows, in turn |
+| Run the proof lints of some pipeline stages | `--stage cut,optimize` | the lints of those stages |
+| Count heartbeats, tactic steps and declarations | `--count` | none |
 | Take tactic steps and declarations out of proofs with a checked rewrite | `--compress` | `reuseProof`, `reprove`, `unusedHave`, `redundantShow`, `unneededClassical`, `shorterBlock`, `unneededStep`, `contractPair`, `inlineHave`, `haveToRefine`, `obtainProjection`, `termExact`, `termCompile`, `simpaUsing`, `rwaAt`, `mergeRw`, `foldHelper` |
 | Also save bytes without changing the steps | `--compress --cosmetic` | adds `restatedType`, `redundantAscription`, `unneededErasure`, `shorterSimp`, `shortProjection`, `shortNames`, `sharedHaveBinders`, `shorterSignature`, `unusedInstance` |
 | Delete theorems nothing uses, or that the given theorems do not need, before building dependencies | `--unused [--root T,…]` | `unusedTheorem` |
@@ -165,6 +176,8 @@ Five lints delete text that a proof step does not need. `restatedType` drops the
 
 Each candidate is replayed on every goal where the step ran, in the recorded metavariable context, next to the original step. When the two leave structurally equal goals, with the same hypothesis names and types, the rest of the proof runs in the same state and the edit is accepted. An inferred type often reaches a coercion or an operation through a different path of instances than the written one. The goals are then equal only up to unfolding instances, and a later tactic such as `rw` may notice. Such edits are accepted only after the whole theorem is elaborated with all its edits, and the group is split on failure as for `unusedHave`. On two Riemann modules, verifying these edits more than doubled the accepted deletions, from 14 to 32.
 
+`noOpStep` deletes a tactic's lines when the info tree records the same goals and local contexts before and after it. `duplicateHave` removes a `have` whose type exactly matches an existing hypothesis after metavariables are instantiated. It replaces all its uses in one edit when the earlier name is accessible and no intervening binder shadows it. Lean re-elaborates the command with the edits and checks that it costs no more in heartbeats.
+
 `shorterSimp` tries dropping the whole list from `simp`, `simp_all`, `simpa` and `dsimp`, then removes arguments from right to left, also trying without `only` when present. It leaves comments, locations and `using` clauses intact and proposes an edit only when replay leaves the same goals within its heartbeat budget and saves at least four UTF-8 bytes.
 
 ```lean
@@ -207,15 +220,16 @@ On `LocalFields.lean` in the Riemann project, which is already golfed by thousan
 
 Most of what separates the readable and compact editions of the Riemann development is declarations: 57% of the readable edition's theorem lines are in lemmas used only in their own file. `foldHelper` folds a theorem that only one other declaration of its module uses, directly or through other such helpers, and that no other module mentions, into that declaration. Each helper becomes a `have` at the start of the theorem's proof, with its binders, statement and proof copied and re-indented, and its uses name the `have`, including uses by dot notation such as `h.helper x`, which become `nm x h` with `h` at the helper's receiver argument. Implicit and instance binders that the theorem already binds the same way are dropped, so the `have` uses the theorem's variables, and `Type*` becomes `Type _`, since a `have` cannot be universe polymorphic. Lean then elaborates every command from the first helper to the theorem: the theorems that stay must keep their statements and docstrings, nothing new may be declared, and the span may take at most twice its heartbeats. When a group fails, each helper is tried alone. A docstring that mentions a folded helper keeps the mention.
 
-### The pipeline: cut, compress, optimize
+### The pipeline: cut, then optimize
 
-`leanperf --golf MODULE_OR_DIR…` (or `scripts/golf`) shrinks proofs in three stages, each of which feeds the next. Every lint belongs to one (`leanperf --list-lints` shows which), and every edit is elaborated before it is written. Run it from the project's root, on a clean working tree, and review the diff.
+`leanperf --golf MODULE_OR_DIR…` (or `scripts/golf`) makes proofs build faster in two stages. Every lint belongs to one (`leanperf --list-lints` shows which), and every edit is elaborated before it is written. Run it from the project's root, on a clean working tree, and review the diff.
 
-1. **Cut** deletes what nothing needs, so that no later pass works on it and more helpers are left with one user to fold into. `--unused` deletes the theorems that nothing in the project mentions, and `--dedup` proves each theorem that restates another by citing it.
-2. **Compress** rewrites proofs in fewer steps and declarations: contractions, closers, folds, inlining. Each rewrite can make a step or a theorem unneeded, so compress runs in rounds with the cuts inside proofs, such as unused `have`s and unneeded steps, and with `--unused`, until a round changes nothing.
-3. **Optimize** makes the remaining steps cheaper to elaborate. It takes only cheaper tactics that add no bytes, since spelling out what `simp` uses can make a module a seventh longer; `--speed` takes them all, and `--no-optimize` none.
+1. **Cut** deletes what is not needed, so that no later pass works on it and more helpers are left with one user to fold into. It proves each theorem that restates another by citing it (`--dedup`), then repeats until nothing changes: theorems that nothing uses (`--unused`), and inside proofs, unused `have`s, duplicate `have`s, steps that do nothing and steps the rest does without.
+2. **Optimize** rewrites what remains: contractions of adjacent steps, closers for blocks, folds of helpers into their theorem, inlining, cheaper tactics. Each round of it is followed by cut again, since a rewrite can leave a step or a theorem unneeded, until a round changes nothing. `--no-optimize` stops after cut.
 
-`--stage cut,compress,optimize` runs the proof lints of the stages it names in one elaborated pass, which is what each round of `--golf` does. `--cosmetic` adds the byte-only lints and `--layout` to each round, and `--strip-comments` first deletes the comments inside declarations. `--keep-unused` keeps the theorems that nothing uses, as for a library whose users are elsewhere.
+Every rewrite answers to the cost model of the [goal](#goal). Where several rewrites compete for the same text, the one that saves the most heartbeats wins, then the one that removes the most steps and declarations, then the shortest; savings under 100 heartbeats count as a tie. After the rewrites of a command are chosen, Lean elaborates the command with them, and a group that takes more heartbeats than the original command is split and retried, so no edit makes a proof slower. `simpa using h` in place of `simp at h` and `exact h`, or `omega` in place of two `apply` steps, is often a step shorter and slower, and is then left out. `--golf` reports the heartbeats, steps, declarations and bytes of the files at the start and end, from `leanperf --count`, which elaborates them with no lint.
+
+`--stage cut,optimize` runs the proof lints of the stages it names in one elaborated pass. `--cosmetic` adds the byte-only lints and `--layout` to each round of optimize, and `--strip-comments` first deletes the comments inside declarations. `--keep-unused` keeps the theorems that nothing uses, as for a library whose users are elsewhere.
 
 `--root T,…` says which theorems the project is for. Cut then deletes every theorem that they do not need, directly or through other theorems, including the results of modules that nothing imports, which `--unused` alone keeps. Definitions, instances and other commands stay, since a tactic can use an instance or a `simp` set without naming it. A root names a theorem by its full name or a suffix of it, and one that names nothing stops the pass.
 
@@ -328,7 +342,7 @@ It proposes for 40% of the Riemann project's adjacent steps, about 2 ms per pair
 
 1. It lists the windows of the modules (`scripts/ml/pairdump.py`).
 2. The current rules propose for them, then the local model when one serves, and with `--codex CALLS`, Codex on batches of 40 windows.
-3. `leanperf --stage cut,compress --rules contractPair` tries every proposal in preview and logs the contractions that Lean accepts. Nothing in the project changes.
+3. `leanperf --stage optimize --rules contractPair` tries every proposal in preview and logs the contractions that Lean accepts. Nothing in the project changes.
 4. The new contractions join the examples, and `scripts/ml/templates.py` relearns the dictionary from all of them.
 
 A rerun of the same modules proposes from the new rules: a module's cached report is keyed by its proposer, the `LEANPERF_PAIR_*` settings and the contents of the rules and tables they read.

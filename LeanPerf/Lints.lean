@@ -1,10 +1,10 @@
 namespace LeanPerf.Lints
 
-/-- Where a lint belongs in the shrinking pipeline: `cut` deletes what is not needed, `compress`
-    writes what remains in fewer steps and declarations, `optimize` makes it cheaper to elaborate,
-    and `layout` arranges the source. -/
+/-- Where a lint belongs in the pipeline: `cut` deletes what is not needed; `optimize` rewrites what
+    remains, faster first, then in fewer steps and declarations, then in fewer bytes (`Steps.worth`);
+    `layout` arranges the source. -/
 inductive Stage where
-  | cut | compress | optimize | layout | none
+  | cut | optimize | layout | none
   deriving BEq, Repr, Inhabited
 
 structure Lint where
@@ -37,34 +37,36 @@ def catalog : List Lint := [
   { name := "fasterTactic", group := "tactics", description := "Replay alternatives and compare elaboration heartbeats", stage := .optimize, replayed := true, info := true },
   { name := "unneededOption", group := "tactics", description := "Remove scoped option overrides after re-elaboration", stage := .cut },
   { name := "unneededSeal", group := "tactics", description := "Remove `seal … in` when the command elaborates as cheaply without it", stage := .cut },
-  { name := "reuseProof", group := "compress", description := "Replace a proof with a shorter local or library term", stage := .compress, replayed := true, mustRemoveSteps := true, info := true },
-  { name := "reprove", group := "compress", description := "Search for a shorter derivation from the original premises and local hypotheses", stage := .compress, mustRemoveSteps := true, info := true },
-  { name := "shorterSignature", group := "compress", description := "Shorten a theorem statement with the same exported type", stage := .compress, cosmetic := true, info := true },
+  { name := "reuseProof", group := "compress", description := "Replace a proof with a shorter local or library term", stage := .optimize, replayed := true, mustRemoveSteps := true, info := true },
+  { name := "reprove", group := "compress", description := "Search for a shorter derivation from the original premises and local hypotheses", stage := .optimize, mustRemoveSteps := true, info := true },
+  { name := "shorterSignature", group := "compress", description := "Shorten a theorem statement with the same exported type", stage := .optimize, cosmetic := true, info := true },
   { name := "unusedHave", group := "compress", description := "Remove local proofs the remaining theorem can do without", stage := .cut },
+  { name := "noOpStep", group := "compress", description := "Delete a tactic step that leaves its goals unchanged", stage := .cut, replayed := true, info := true },
+  { name := "duplicateHave", group := "compress", description := "Use an existing hypothesis in place of a duplicate local proof", stage := .cut, replayed := true, info := true },
   { name := "restatedType", group := "compress", description := "Drop a `have` or `obtain` type that Lean infers from the value", stage := .cut, cosmetic := true, replayed := true, info := true },
   { name := "redundantAscription", group := "compress", description := "Drop `(e : T)` or a `fun` binder type that restates the expected type", stage := .cut, cosmetic := true, replayed := true, info := true },
   { name := "redundantShow", group := "compress", description := "Delete a `show` that leaves the goal unchanged", stage := .cut, replayed := true, info := true },
   { name := "unneededClassical", group := "compress", description := "Delete a `classical` the proof does not need", stage := .cut, replayed := true, info := true },
   { name := "unneededErasure", group := "compress", description := "Delete `-f` from a `simp` that gives the same result without it", stage := .cut, cosmetic := true, replayed := true, info := true },
   { name := "shorterSimp", group := "compress", description := "Shorten a simplifier argument list while leaving the same goals", stage := .cut, cosmetic := true, replayed := true, info := true },
-  { name := "contractPair", group := "compress", description := "Replace two adjacent steps with one that leaves a proof the rest of the block finishes", stage := .compress, replayed := true, info := true },
+  { name := "contractPair", group := "compress", description := "Replace two adjacent steps with one that leaves a proof the rest of the block finishes", stage := .optimize, replayed := true, info := true },
   { name := "unneededStep", group := "compress", description := "Delete a tactic step that the rest of its block does without", stage := .cut, replayed := true, info := true },
-  { name := "inlineHave", group := "compress", description := "Use a local proof where it is needed when the rest of its block names it once", token := "have", stage := .compress },
-  { name := "obtainProjection", group := "compress", description := "Use projections of a local in place of a flat `obtain` or `rcases` pattern", stage := .compress, info := true },
-  { name := "sharedHaveBinders", group := "compress", description := "Drop the binders of a `have` that the theorem binds the same way, with the arguments its uses pass", token := "have", stage := .compress, cosmetic := true },
-  { name := "haveToRefine", group := "compress", description := "Prove a `have` that only the last `exact` uses as a hole of that step, `refine e ?_`", token := "have", stage := .compress },
-  { name := "termExact", group := "compress", description := "Write the term for `by exact e`, and `fun x ↦ e` for `by intro x; exact e`", token := "exact", stage := .compress },
-  { name := "termCompile", group := "compress", description := "Write structural tactic blocks as terms with short tactic proofs for subgoals", token := "by", stage := .compress, mustRemoveSteps := true },
-  { name := "simpaUsing", group := "compress", description := "Replace `simp at h` followed by a final `exact h` with `simpa using h`", token := "simp", stage := .compress },
-  { name := "rwaAt", group := "compress", description := "Replace `rw [L] at h` followed by a final `exact h` with `rwa [L] at h`", token := "rw", stage := .compress },
-  { name := "mergeRw", group := "compress", description := "Merge consecutive `rw` steps at the same location when they fit on one line", token := "rw", stage := .compress },
-  { name := "shortProjection", group := "compress", description := "Write `.1` and `.2` for `.mp` and `.mpr`", stage := .compress, cosmetic := true },
-  { name := "shortNames", group := "compress", description := "Give the locals a proof binds the shortest free names", stage := .compress, cosmetic := true, info := true },
-  { name := "foldHelper", group := "compress", description := "Fold a lemma that one theorem of the module uses, and no other module, into that theorem", stage := .compress },
-  { name := "shorterBlock", group := "compress", description := "Close a proof block, or its last steps, with one shorter tactic", stage := .compress, replayed := true, info := true },
+  { name := "inlineHave", group := "compress", description := "Use a local proof where it is needed when the rest of its block names it once", token := "have", stage := .optimize },
+  { name := "obtainProjection", group := "compress", description := "Use projections of a local in place of a flat `obtain` or `rcases` pattern", stage := .optimize, info := true },
+  { name := "sharedHaveBinders", group := "compress", description := "Drop the binders of a `have` that the theorem binds the same way, with the arguments its uses pass", token := "have", stage := .optimize, cosmetic := true },
+  { name := "haveToRefine", group := "compress", description := "Prove a `have` that only the last `exact` uses as a hole of that step, `refine e ?_`", token := "have", stage := .optimize },
+  { name := "termExact", group := "compress", description := "Write the term for `by exact e`, and `fun x ↦ e` for `by intro x; exact e`", token := "exact", stage := .optimize },
+  { name := "termCompile", group := "compress", description := "Write structural tactic blocks as terms with short tactic proofs for subgoals", token := "by", stage := .optimize, mustRemoveSteps := true },
+  { name := "simpaUsing", group := "compress", description := "Replace `simp at h` followed by a final `exact h` with `simpa using h`", token := "simp", stage := .optimize },
+  { name := "rwaAt", group := "compress", description := "Replace `rw [L] at h` followed by a final `exact h` with `rwa [L] at h`", token := "rw", stage := .optimize },
+  { name := "mergeRw", group := "compress", description := "Merge consecutive `rw` steps at the same location when they fit on one line", token := "rw", stage := .optimize },
+  { name := "shortProjection", group := "compress", description := "Write `.1` and `.2` for `.mp` and `.mpr`", stage := .optimize, cosmetic := true },
+  { name := "shortNames", group := "compress", description := "Give the locals a proof binds the shortest free names", stage := .optimize, cosmetic := true, info := true },
+  { name := "foldHelper", group := "compress", description := "Fold a lemma that one theorem of the module uses, and no other module, into that theorem", stage := .optimize },
+  { name := "shorterBlock", group := "compress", description := "Close a proof block, or its last steps, with one shorter tactic", stage := .optimize, replayed := true, info := true },
   { name := "unusedInstance", group := "compress", description := "Delete an instance argument that neither the statement nor the proof uses", stage := .cut, cosmetic := true },
   { name := "unusedTheorem", group := "unused", description := "Delete a theorem that nothing else in the project mentions", stage := .cut },
-  { name := "rewrite", group := "propose", description := "Replace a theorem with a shorter one that a proposer suggests and Lean accepts", stage := .compress },
+  { name := "rewrite", group := "propose", description := "Replace a theorem with a shorter one that a proposer suggests and Lean accepts", stage := .optimize },
   { name := "joinLines", group := "layout", description := "Join a line to the one above when the command parses to the same syntax", stage := .layout },
   { name := "stripComments", group := "layout", description := "Delete the comments inside a declaration (only with `--rules`)", stage := .layout, optIn := true }]
 

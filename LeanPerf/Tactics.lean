@@ -11,6 +11,7 @@ import LeanPerf.Propose
 import LeanPerf.ProofCompression
 import LeanPerf.Redundant
 import LeanPerf.Prune
+import LeanPerf.Cut
 import LeanPerf.Reprove
 import LeanPerf.Signature
 
@@ -181,7 +182,7 @@ def placeAt (text : String) (col : Nat) : String :=
     "\n".intercalate (first :: rest.map fun l => if l.trimAscii.isEmpty then l else pad ++ l)
   | _ => text
 
-def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : Nat) (shorter : Bool) :
+def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : Nat) (bytes : Bool) :
     IO (Array Edit) := do
   let mut edits := #[]
   for s in sites input tree (fun text => !(candidates text).isEmpty) do
@@ -196,7 +197,8 @@ def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : 
       if tried.contains c then continue
       tried := tried.push c
       let isQuery := (head c).endsWith "?"
-      if shorter && !isQuery && c.utf8ByteSize ≥ s.text.utf8ByteSize then continue
+      -- `--tactics --shorter` asks for cheaper tactics that are also shorter.
+      if bytes && !isQuery && c.utf8ByteSize ≥ s.text.utf8ByteSize then continue
       let limit := if isQuery then 0 else (best.map (·.2)).getD base
       let some (cost, _, sugg) ← trySite map s c limit (some ref)
         | continue
@@ -208,7 +210,8 @@ def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : 
       edits := edits.push {
         rule := "fasterTactic"
         message := s!"{s.text.take 60} → {c.take 60}: {base / 1000} → {cost / 1000} heartbeats"
-        range := s.range, newText := placeAt c (map.toPosition s.range.start).column }
+        range := s.range, newText := placeAt c (map.toPosition s.range.start).column
+        saved := (base : Int) - cost }
   return edits
 
 /-- The optional `only` and bracketed arguments of a simplifier call. -/
@@ -371,7 +374,7 @@ private def statementOf (input : String) (cmd : Syntax) : String :=
 
 /-- What the lints that read one command at a time propose for it, in order. `on` says which run.
     The lints that read info trees run on each tree in turn. -/
-private def commandEdits (on : String → Bool) (e : Elaborated) (minSaving : Nat) (shorter : Bool)
+private def commandEdits (on : String → Bool) (e : Elaborated) (minSaving : Nat) (bytes : Bool)
     (instances : Option (Name → Bool)) : IO (Array Edit) := do
   let { input, map, cmd, pctx, ctx, before, after, .. } := e
   let mut out : Array Edit := #[]
@@ -390,9 +393,11 @@ private def commandEdits (on : String → Bool) (e : Elaborated) (minSaving : Na
   if on "unusedHave" then
     if let some x ← Prune.proof? input map cmd pctx ctx before after then
       out := out.push (ofLsp map "unusedHave" "Remove unused local proofs" x)
+  let cut := Cut.rules.filter on
+  unless cut.isEmpty do out := out ++ (← Cut.edits e cut)
   let redundant := Redundant.rules.filter on
   for t in e.trees do
-    if on "fasterTactic" then out := out ++ (← tacticEdits input map t minSaving shorter)
+    if on "fasterTactic" then out := out ++ (← tacticEdits input map t minSaving bytes)
     if on "shorterSimp" then out := out ++ (← simpEdits input map t)
     if on "contractPair" then
       out := out ++ (← Blocks.contractPairs input map t (statement := statementOf input cmd) (spent := e.spent))
@@ -433,14 +438,18 @@ structure Result where
   /-- The tactic steps (`Steps.count`) and declarations of the module as it was read. -/
   steps : Nat := 0
   decls : Nat := 0
+  /-- The raw heartbeats its commands took to elaborate, with info trees when a lint reads them. -/
+  heartbeats : Nat := 0
   deriving Inhabited
 
 /-- Elaborate `input` on top of `env` (its imports), collecting the edits of the lints that
     `enabled` names. `compression` is the index of imported proofs for `reuseProof`, `instances` says
     which instance arguments other modules cite for `unusedInstance`, `proposer` is the command of
-    `rewrite`, and `external` names the theorems that other modules mention. -/
+    `rewrite`, and `external` names the theorems that other modules mention. `shorter` selects the
+    disjoint edits worth the most (`Steps.worth`); `bytes` makes `fasterTactic` keep only shorter
+    tactics, as `--tactics --shorter` asks. -/
 def analyze (env : Environment) (main : Name) (fileName input : String) (opts : Options)
-    (enabled : String → Bool) (minSaving : Nat := 1000) (shorter := false)
+    (enabled : String → Bool) (minSaving : Nat := 1000) (shorter := false) (bytes := false)
     (compression : Option ProofCompression.Index := none) (instances : Option (Name → Bool) := none)
     (proposer : Option String := none) (external : Array String := #[]) : IO Result := do
   let ictx := Parser.mkInputContext input fileName
@@ -490,6 +499,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
     | .ok ((), after) =>
       -- What the command cost to elaborate bounds what replaying its steps may cost.
       let spent := (← IO.getNumHeartbeats) - h0
+      res := { res with heartbeats := res.heartbeats + spent }
       if proposer.isSome || fold then
         records := records.push { cmd, ctx, before, after := if after.messages.hasErrors then before else after
                                   heartbeats := spent }
@@ -500,7 +510,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
       else
         let el : Elaborated := { input, map := ictx.fileMap, fileName, cmd, pctx, ctx, before, after, spent
                                  trees := after.infoState.trees.toArray.map (Replay.withEnv before.env) }
-        let mut mine ← commandEdits enabled el minSaving shorter instances
+        let mut mine ← commandEdits enabled el minSaving bytes instances
         -- `reuseProof` also offers the theorems of the module proved so far.
         if let some imports := compression then
           let mut names : NameSet := {}
@@ -519,7 +529,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         -- Edits that were each checked alone must also work together. An edit checked only by
         -- replaying its step is also checked in the command: the info tree can record a nested
         -- `by` block in a state the elaborator does not reach, as in a `calc` step.
-        if mine.size > 1 || mine.any (Lints.replayed.contains ·.rule) then
+        -- Every edit set is also checked for speed: the command must not elaborate more slowly.
+        unless mine.isEmpty do
           let kept ← Combine.check input ictx.fileMap cmd pctx ctx before after (shorter := shorter) (trials := 15) mine
           mine := kept.map (mine[·]!)
         res := { res with edits := res.edits ++ mine }
