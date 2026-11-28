@@ -302,7 +302,8 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree)
     (maxSteps : Nat := 24) (maxChecks : Nat := 40) (statement := "") (width := 100) (spent : Nat := 0) :
     IO (Array Edit) := do
   let runs := runsByRange tree
-  let model ← StepProposer.command
+  let proposer ← StepProposer.configure
+  let log ← IO.getEnv "LEANPERF_PAIR_LOG"
   let debug ← debugging "pair"
   let trace (what : String) : IO Unit := do
     if debug then IO.eprintln s!"contractPair: {what}"; (← IO.getStderr).flush
@@ -367,12 +368,11 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree)
         let mut found : Option (Syntax × String × Nat) := none
         let fixed := if k == 2 then pairCandidates input win[0]!.1 win[1]!.1 texts[0]! texts[1]! else #[]
         trace s!"  window {" / ".intercalate (texts.toList.map fun t => (t.take 50).toString)}"
-        let goal ← match model, ga with
-          | some _, some g => StepProposer.goalText map g.ci g.mctx g.goal
-          | _, _ => pure ""
-        let proposed ← match model with
-          | some m => StepProposer.modelCandidates m statement previous goal texts
-          | none => pure #[]
+        let renderGoal := match ga with
+          | some g => StepProposer.goalText map g.ci g.mctx g.goal
+          | none => pure ""
+        let goal ← if log.isSome && proposer.enabled then some <$> renderGoal else pure none
+        let proposed ← proposer.candidates statement previous (goal.elim renderGoal pure) texts
         let cands := (fixed ++ proposed.filter (!fixed.contains ·)).qsort (·.utf8ByteSize < ·.utf8ByteSize)
         for c in cands do
           if checks ≥ maxChecks then break
@@ -411,10 +411,10 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree)
         if let some (stx, c, cost) := found then
           -- Accepted contractions are training data for the rules and the model, with what the
           -- sequence cost before and after, in raw heartbeats.
-          if let some log ← IO.getEnv "LEANPERF_PAIR_LOG" then
+          if let some log := log then
             let h ← IO.FS.Handle.mk log .append
             h.putStrLn (Json.mkObj [("source", "leanperf"), ("statement", statement),
-              ("previous", toJson previous), ("goal", goal), ("steps", toJson texts), ("merged", c),
+              ("previous", toJson previous), ("goal", goal.getD ""), ("steps", toJson texts), ("merged", c),
               ("before", last), ("after", cost)]).compress
           let sv := (savedOf.extract i (i + k)).foldl (· + ·) 0 + ((last : Int) - cost)
           savedOf := (savedOf.extract 0 i).push sv ++ savedOf.extract (i + k) savedOf.size

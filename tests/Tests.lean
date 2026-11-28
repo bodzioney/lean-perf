@@ -1092,6 +1092,48 @@ def contractedPairs : IO Unit := withFixture fun r => do
   check (!has t "  exact h\n" && has t "  exact fun x y ↦ hq\n") t
   ok (← sh "lake" #["env", "lean", path.toString] r)
 
+/-- Compare ordered candidates from both dictionary matchers on examples of each window size. -/
+def dictionaryEquivalence : IO Unit := do
+  let r ← root
+  let examples (name : String) : IO (Array (Array String)) := do
+    let contents ← IO.FS.readFile (r / "data" / name)
+    contents.lines.toArray.mapM fun line =>
+      IO.ofExcept (Json.parse line.toString >>= (·.getObjValAs? (Array String) "steps"))
+  let rule ← examples "rule-examples.jsonl"
+  let speed ← examples "speed-examples.jsonl"
+  let env := #[("LEANPERF_PAIR_NEXT", some ""), ("LEANPERF_PAIR_URL", some "http://127.0.0.1:1"),
+    ("LEANPERF_PAIR_DICT", none), ("LEANPERF_SPEED_DICT", none),
+    ("LEANPERF_PAIR_DICT_N", none), ("LEANPERF_PAIR_DICT_MIN", none)]
+  let compare (req : Json) (overrides : Array (String × Option String) := #[]) := do
+    let env := env ++ overrides
+    let py ← IO.Process.output { cmd := (r / "scripts" / "pair-dict").toString, cwd := r, env }
+      (some req.compress)
+    check (py.exitCode == 0) py.stderr
+    let native ← run #["--pair-candidates"] r (some req.compress) env
+    ok native
+    let candidates (text : String) :=
+      IO.ofExcept (Json.parse text >>= (·.getObjValAs? (Array String) "candidates"))
+    let expected ← candidates py.stdout
+    let actual ← candidates native.out
+    check (actual == expected) s!"{req.compress}\nPython: {py.stdout}\nLean: {native.out}"
+    return actual
+  for width in [2, 3] do
+    let rows := rule.filter (·.size == width)
+    check (rows.size ≥ 104) s!"too few {width}-step examples"
+    for i in [:104] do
+      discard <| compare (Json.mkObj [("steps", toJson rows[i * rows.size / 104]!)])
+  for steps in speed do
+    discard <| compare (Json.mkObj [("kind", "speed"), ("steps", toJson steps)])
+  -- The repeated hole compares tokens and renders the whitespace from its first occurrence.
+  withTemp fun d => do
+    let path := d / "rules"
+    let row := r#"{"patterns":[[["l","copy"],["h",0],["l","<|>"],["l","ζηₓ.٢"],["l","٧.٥"]],"# ++
+      r#"[["l","again"],["h",0]]],"merged":[["l","exact",""],["h",0,"\t"]],"support":2}"#
+    IO.FS.writeFile path (row ++ "\n")
+    let req := Json.mkObj [("first", "　copy αᵥ.₅  β <|> ζηₓ.٢ ٧.٥"), ("second", "again αᵥ.₅\tβ")]
+    let actual ← compare req #[("LEANPERF_PAIR_DICT", some path.toString)]
+    check (actual == #["exact\tαᵥ.₅  β"]) s!"unexpected candidates for {req.compress}"
+
 /-- Where no two steps merge, three can: the peephole window grows to three steps, and a proposer
     sees all of them. -/
 def contractedTriples : IO Unit := withFixture fun r => do
@@ -1400,7 +1442,8 @@ def tests : List (String × IO Unit) := [
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),
   ("no-op tactic steps", noOpSteps), ("duplicate local hypotheses", duplicateHaves),
-  ("redundant proof steps", redundantSteps), ("simp erasures", simpErasures), ("shorter blocks", shorterBlocks), ("shorter simp", shorterSimp), ("unneeded steps", unneededSteps), ("redundant ascriptions", redundantAscriptions), ("joined lines", joinedLines), ("stripped comments", strippedComments), ("golf rules", golfRules), ("golf obtain projection", golfObtainProjection), ("golf term compile", golfTermCompile), ("golf tactic pairs", golfTacticPairs), ("folded helpers", foldedHelpers), ("wrapped suggestions", wrappedSuggestions), ("contracted pairs", contractedPairs), ("contracted triples", contractedTriples), ("shortened names", shortenedNames), ("proposed rewrites", proposedRewrites), ("proposed groups", proposedGroups), ("lemma declarations", lemmaDeclarations),
+  ("redundant proof steps", redundantSteps), ("simp erasures", simpErasures), ("shorter blocks", shorterBlocks), ("shorter simp", shorterSimp), ("unneeded steps", unneededSteps), ("redundant ascriptions", redundantAscriptions), ("joined lines", joinedLines), ("stripped comments", strippedComments), ("golf rules", golfRules), ("golf obtain projection", golfObtainProjection), ("golf term compile", golfTermCompile), ("golf tactic pairs", golfTacticPairs), ("folded helpers", foldedHelpers), ("wrapped suggestions", wrappedSuggestions), ("contracted pairs", contractedPairs), ("contracted triples", contractedTriples),
+  ("dictionary equivalence", dictionaryEquivalence), ("shortened names", shortenedNames), ("proposed rewrites", proposedRewrites), ("proposed groups", proposedGroups), ("lemma declarations", lemmaDeclarations),
   ("unused theorems", unusedTheorems), ("unused theorems for a root", rootedTheorems), ("unused theorems by namespace", unusedNamespaces), ("unused instance arguments", unusedInstances),
   ("type matching with dependent and unused arguments", matchingTypes), ("select named lints", lintSelection),
   ("permuted dependent statements", permutedStatements)]

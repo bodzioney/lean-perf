@@ -957,17 +957,16 @@ private unsafe def answer (slot : Build.Slot) (w : Workspace) (m : Name) (req : 
   let compress := (req.getObjValAs? Bool "compress").toOption.getD false
   let layout := (req.getObjValAs? Bool "layout").toOption.getD false
   let propose := (req.getObjValAs? String "propose").toOption.getD ""
-  -- Tactic rewrites depend on the proposer and the rules and tables it reads.
-  let pairs ← if !tactics then pure "" else do
+  -- Tactic reports and their workers depend on the proposer and the rules and tables it reads.
+  -- Use the same worker key for the report and its follow-up check.
+  let pairs ← if !tactics && !checking then pure "" else do
     let vars := ["LEANPERF_PAIR_MODEL", "LEANPERF_PAIR_NEXT", "LEANPERF_PAIR_DICT", "LEANPERF_PAIR_TABLE",
       "LEANPERF_PAIR_URL", "LEANPERF_PAIR_DICT_N", "LEANPERF_PAIR_DICT_MIN"]
     let values : List (Option String) ← vars.mapM fun v => (IO.getEnv v : IO (Option String))
-    let checkout := (← IO.appPath).parent >>= (·.parent) >>= (·.parent) >>= (·.parent)
     let speed ← IO.getEnv "LEANPERF_SPEED_DICT"
-    let files : List String := (values.filterMap id).filter (·.endsWith ".jsonl") ++ speed.toList ++
-      (checkout.map fun r => [(r / "data" / "contractions.jsonl").toString,
-        (r / "data" / "speedups.jsonl").toString]).getD []
-    let contents ← files.mapM fun (f : String) => do
+    let files : List String := (values.filterMap id).filter (·.endsWith ".jsonl") ++
+      [← Dictionary.path false, ← Dictionary.path true]
+    let contents ← files.eraseDups.mapM fun (f : String) => do
       if !f.isEmpty && (← System.FilePath.pathExists f) then return hash (← IO.FS.readFile f) else return (0 : UInt64)
     pure s!"-pairs{hash (values, speed, contents)}"
   let tacticReport := w.cache / "tactics" /
@@ -986,7 +985,8 @@ private unsafe def answer (slot : Build.Slot) (w : Workspace) (m : Name) (req : 
         let hdr : HeaderSyntax := stx
         pure (hash (hdr.isModule, hdr.imports))
       else pure job.headerKey
-    Build.submit slot (hash (headerKey, job.options, job.deps.map (·.dir.toString))) dir true
+    -- A changed dictionary needs a fresh process because workers load each path only once.
+    Build.submit slot (hash (headerKey, job.options, job.deps.map (·.dir.toString), pairs)) dir true
     if raw then
       let result : Json ← Build.readJson (dir / "result.json")
       if cacheTactics && (result.getObjValAs? Nat "elabErrors").toOption == some 0 then

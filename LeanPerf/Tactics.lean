@@ -184,7 +184,7 @@ def placeAt (text : String) (col : Nat) : String :=
   | _ => text
 
 /-- Ask the proposer for one-step replacements for this tactic occurrence. -/
-private def speedCandidates (model : String) (map : FileMap) (statement : String) (s : Site) :
+private def speedCandidates (proposer : StepProposer.Proposer) (map : FileMap) (statement : String) (s : Site) :
     IO (Array String) := do
   let some (ci, mctx, g) := s.runs[0]? | return #[]
   let kinds := Steps.tacticKinds ci.env
@@ -193,20 +193,19 @@ private def speedCandidates (model : String) (map : FileMap) (statement : String
     | .ok stx => Steps.count kinds stx == 1
     | .error _ => false
   if !single s.text then return #[]
-  let goal ← StepProposer.goalText map ci mctx g
-  let cs ← StepProposer.modelCandidates model statement #[] goal #[s.text] (kind := some "speed")
+  let cs ← proposer.candidates statement #[] (StepProposer.goalText map ci mctx g) #[s.text]
   return cs.filter fun c => c != s.text && single c
 
 /-- Find cheaper replacements for individual tactics by replaying fixed and learned candidates. -/
 def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : Nat) (bytes : Bool)
     (statement := "") : IO (Array Edit) := do
-  let model ← StepProposer.command
+  let proposer ← StepProposer.configure (speed := true)
   let log ← IO.getEnv "LEANPERF_PAIR_LOG"
   let mut edits := #[]
-  for s in sites input tree (fun text => model.isSome || !(candidates text).isEmpty) do
+  for s in sites input tree (fun text => proposer.enabled || !(candidates text).isEmpty) do
     if s.text.contains "/-" || s.text.contains "--" then continue
     let fixed := candidates s.text
-    let proposed ← model.elim (pure #[]) fun m => speedCandidates m map statement s
+    let proposed ← if proposer.enabled then speedCandidates proposer map statement s else pure #[]
     if fixed.isEmpty && proposed.isEmpty then continue
     let some (base, ref, hints) ← trySite map s s.text 0 none | continue
     if base < minSaving then continue
