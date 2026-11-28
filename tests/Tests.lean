@@ -469,6 +469,29 @@ def tactics : IO Unit := withFixture fun r => do
     !has t "erw" && !has t "by grind\n") t
   ok (← sh "lake" #["env", "lean", path.toString] r)
 
+/-- Replay a speed proposal for a tactic outside the fixed list and log the accepted replacement. -/
+def proposedSpeedup : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "Speed.lean"
+  let log := r / "speed.jsonl"
+  let stmt := "theorem speed (a : Nat) : a = a := by "
+  IO.FS.writeFile path (stmt ++ "omega\n")
+  let script := r / "speed.sh"
+  IO.FS.writeFile script ("#!/bin/sh\npython3 -c 'import json,sys; r=json.load(sys.stdin); " ++
+    "print(json.dumps({\"candidates\": [\"skip\", \"rfl\"] if r.get(\"kind\") == \"speed\" " ++
+    "and r[\"steps\"] == [\"omega\"] and \"⊢\" in r[\"goal\"] else []}))'\n")
+  ok (← sh "chmod" #["+x", script.toString] r)
+  let o ← run #["--stage", "optimize", "--rules", "fasterTactic", "--min-saving", "0",
+    "--check", "--apply", path.toString] r (env := #[("LEANPERF_PAIR_MODEL", some script.toString),
+      ("LEANPERF_PAIR_LOG", some log.toString)])
+  ok o
+  hasErr o "fasterTactic: omega → rfl"
+  check ((← IO.FS.readFile path) == stmt ++ "rfl\n") o.err
+  let row ← IO.ofExcept (Json.parse (← IO.FS.readFile log))
+  let base ← IO.ofExcept (row.getObjValAs? Nat "before")
+  let cost ← IO.ofExcept (row.getObjValAs? Nat "after")
+  check (get row ["kind"] == "speed" && get row ["steps"] == toJson #["omega"] &&
+    get row ["merged"] == "rfl" && cost < base) s!"{row}"
+
 def unneededSeals : IO Unit := withFixture fun r => do
   let path := r / "Fixture" / "Seals.lean"
   let needed := "seal g in\ntheorem needsSeal : g 1 = g 1 := by\n  fail_if_success have : g 1 = 1 := rfl\n  rfl\n"
@@ -704,6 +727,41 @@ def simpErasures : IO Unit := withFixture fun r => do
   check (has t keep && has t "n = 3 := by\n  simp at h\n" && has t "simp [-two_eq] at h\n  exact h\n" &&
     !has t "Nat.mul_one") t
   ok (← sh "lake" #["env", "lean", path.toString] r)
+
+def repeatedGoals : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "Repeated.lean"
+  let single := "theorem different (a : Nat) : a < a + 2 :=\n" ++
+    "  have h : a < a + 2 := by omega\n  h\n"
+  let repeated := fun (name arg : String) =>
+    s!"theorem {name} ({arg} : Nat) : {arg} < {arg} + 1 :=\n" ++
+      s!"  have h : {arg} < {arg} + 1 := by omega\n  h\n"
+  let contents := repeated "one" "a" ++ repeated "two" "b" ++ repeated "three" "c" ++ single
+  let flags := #["--compress", "--rules", "repeatedGoal", path.toString]
+  IO.FS.writeFile path contents
+  let o ← run flags r
+  ok o
+  hasErr o "repeatedGoal: 3 sites prove ∀ (a : Nat), a < a + 1"
+  hasErr o "heartbeats to save (lines 2, 5, 8)"
+  check (count o.err "repeatedGoal:" == 1) o.err
+  check o.out.isEmpty o.out
+  let applied ← run (flags.push "--apply") r
+  ok applied
+  hasErr applied "0 edits"
+  check ((← IO.FS.readFile path) == contents) "repeatedGoal changed the source"
+  IO.FS.writeFile path (single ++ "theorem first : True := by trivial\ntheorem second : True := by trivial\n" ++
+    "theorem outer (a : Nat) : a < a + 2 ∧ True := by\n  constructor\n  · omega\n  · trivial\n")
+  let none ← run flags r
+  ok none
+  checkNot (has none.err "repeatedGoal:") none.err
+  -- The enclosing proofs cannot be counted because their statements mention a generated name.
+  IO.FS.writeFile path ("axiom aux._generated : Prop\naxiom auxProof : aux._generated\n" ++
+    "theorem first (a : Nat) : a < a + 1 ∧ aux._generated := by\n  constructor\n  · omega\n  · exact auxProof\n" ++
+    "theorem second (b : Nat) : b < b + 1 ∧ aux._generated := by\n  constructor\n  · omega\n  · exact auxProof\n")
+  let bullets ← run flags r
+  ok bullets
+  hasErr bullets "repeatedGoal: 2 sites prove ∀ (a : Nat), a < a + 1"
+  hasErr bullets "heartbeats to save (lines 5, 9)"
+  check (count bullets.err "repeatedGoal:" == 1) bullets.err
 
 def shorterBlocks : IO Unit := withFixture fun r => do
   let path := r / "Fixture" / "Blocks.lean"
@@ -1333,10 +1391,11 @@ def tests : List (String × IO Unit) := [
   ("syntactic pass runs nothing", syntacticRunsNothing), ("checked apply without a build", checkedApplyWithoutBuild),
   ("check rejects a wrong proof", checkRejectsWrongProof), ("checked apply with a build", checkedApplyWithBuild), ("touched source still built", touchedSourceStillBuilt),
   ("language server, syntax pass", lspSyntax), ("language server, elaborated pass", lspElaborated),
-  ("cheaper tactics", tactics), ("unneeded seals", unneededSeals), ("tactic cache and dependency skeletons", tacticCache),
+  ("cheaper tactics", tactics), ("proposed speedup", proposedSpeedup),
+  ("unneeded seals", unneededSeals), ("tactic cache and dependency skeletons", tacticCache),
   ("parallel tactic replay", parallelReplays), ("arithmetic premise selection", arithmeticPremises),
   ("explicit arithmetic premises", explicitArithmeticPremises),
-  ("proof compression", proofCompression),
+  ("proof compression", proofCompression), ("repeated goals", repeatedGoals),
   ("maximum nonoverlapping savings", overlappingSavings), ("signature compression", signatureCompression),
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),

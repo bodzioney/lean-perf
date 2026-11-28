@@ -3,12 +3,14 @@
 best supported first, and optionally from another proposer after them.
 
 It reads {"steps": [...]} (or "first" and "second") on standard input and writes {"candidates": [...]}.
+For {"kind": "speed"} it uses the single-step speed dictionary, best savings first.
 
 With nothing set, it uses the dictionary that comes with LeanPerf (data/contractions.jsonl), and the
 model of scripts/pair-local after it when a server answers at LEANPERF_PAIR_URL.
 
 Environment:
   LEANPERF_PAIR_DICT     the templates, a JSON-lines file written by templates.py
+  LEANPERF_SPEED_DICT    the speed templates (default: data/speedups.jsonl)
   LEANPERF_PAIR_DICT_N   how many candidates to give at most (default: 8)
   LEANPERF_PAIR_DICT_MIN the support a template needs when it writes a name the steps do not show,
                          such as a lemma it learned from one example (default: 2)
@@ -37,11 +39,11 @@ def load(path):
     return out
 
 
-def novel(template, steps):
+def novel(template, steps, speed=False):
     """Whether the template writes an identifier that is not a tactic or keyword and that `steps` do not show."""
     shown = {t for s in steps for t, _, _ in templates.tokens(s)}
     return any(it[0] == "l" and (it[1][0].isalpha() or it[1][0] == "_") and not templates.literal(it[1])
-               and it[1] not in shown for it in template[1])
+               and it[1] not in shown for it in template[1][int(speed):])
 
 
 def serving(url):
@@ -57,26 +59,28 @@ def serving(url):
 def main():
     raw = sys.stdin.read()
     req = json.loads(raw)
+    speed = req.get("kind") == "speed"
     steps = req.get("steps") or [req.get("first", ""), req.get("second", "")]
     limit = int(os.environ.get("LEANPERF_PAIR_DICT_N", "8"))
     least = int(os.environ.get("LEANPERF_PAIR_DICT_MIN", "2"))
     out = []
-    path = os.environ.get("LEANPERF_PAIR_DICT", os.path.join(HERE, "..", "data", "contractions.jsonl"))
+    var, name = ("LEANPERF_SPEED_DICT", "speedups.jsonl") if speed else ("LEANPERF_PAIR_DICT", "contractions.jsonl")
+    path = os.environ.get(var, os.path.join(HERE, "..", "data", name))
     if path and os.path.exists(path):
-        heads = [s.split()[0] if s.split() else "" for s in steps]
+        heads = [templates.head(s, speed) for s in steps]
         for t, support in load(path):
             pats = t[0]
             if len(pats) != len(steps) or any(p and p[0][0] == "l" and p[0][1] != h for p, h in zip(pats, heads)):
                 continue
-            if support < least and novel(t, steps):
+            if support < least and novel(t, steps, speed):
                 continue
             for c in templates.instances(t, steps):
-                if "\n" not in c and c not in out and not pairprompt.glued(steps, c):
+                if c not in out and (speed or ("\n" not in c and not pairprompt.glued(steps, c))):
                     out.append(c)
             if len(out) >= limit:
                 break
     out = out[:limit]
-    nxt = os.environ.get("LEANPERF_PAIR_NEXT")
+    nxt = None if speed else os.environ.get("LEANPERF_PAIR_NEXT")
     if nxt is None and serving(os.environ.get("LEANPERF_PAIR_URL", "http://127.0.0.1:8090/v1/chat/completions")):
         nxt = "'" + os.path.join(HERE, "pair-local").replace("'", "'\\''") + "'"
     if nxt:

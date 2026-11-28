@@ -31,6 +31,8 @@ examples = []
 for f in args + twice:
     for line in open(f):
         e = json.loads(line)
+        if e.get("kind") == "speed":
+            continue
         if any(h in e.get("path", "") for h in hold):
             continue
         # Deleting a step is unneededStep's work, and joining the steps saves nothing.

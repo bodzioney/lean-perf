@@ -1,0 +1,24 @@
+{"kind": "speed", "steps": ["norm_num"], "merged": "simp"}
+{"kind": "speed", "steps": ["norm_num [h]"], "merged": "simp [h]"}
+{"kind": "speed", "steps": ["nlinarith"], "merged": "linarith"}
+{"kind": "speed", "steps": ["nlinarith [h]"], "merged": "linarith [h]"}
+{"kind": "speed", "steps": ["nlinarith only [h]"], "merged": "linarith only [h]"}
+{"kind": "speed", "steps": ["nlinarith"], "merged": "positivity"}
+{"kind": "speed", "steps": ["linarith"], "merged": "assumption"}
+{"kind": "speed", "steps": ["linarith [h]"], "merged": "assumption"}
+{"kind": "speed", "steps": ["linarith"], "merged": "omega"}
+{"kind": "speed", "steps": ["erw [h]"], "merged": "rw [h]"}
+{"kind": "speed", "steps": ["erw [h] at k"], "merged": "rw [h] at k"}
+{"kind": "speed", "steps": ["simp [h]"], "merged": "rw [h]"}
+{"kind": "speed", "steps": ["simp only [h]"], "merged": "rw [h]"}
+{"kind": "speed", "steps": ["simp_rw [h]"], "merged": "rw [h]"}
+{"kind": "speed", "steps": ["aesop"], "merged": "simp_all"}
+{"kind": "speed", "steps": ["aesop"], "merged": "simp"}
+{"kind": "speed", "steps": ["grind"], "merged": "omega"}
+{"kind": "speed", "steps": ["grind"], "merged": "linarith"}
+{"kind": "speed", "steps": ["grind"], "merged": "positivity"}
+{"kind": "speed", "steps": ["grind"], "merged": "simp_all"}
+{"kind": "speed", "steps": ["grind"], "merged": "simp"}
+{"kind": "speed", "steps": ["decide"], "merged": "rfl"}
+{"kind": "speed", "steps": ["simp_all"], "merged": "simp"}
+{"kind": "speed", "steps": ["field_simp"], "merged": "simp"}

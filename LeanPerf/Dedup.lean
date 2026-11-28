@@ -822,6 +822,9 @@ private def worker (context : IO.Ref (Option Context)) (dir : FilePath) (query :
       let range := map.utf8RangeToLspRange e.range
       { rule := e.rule, message := e.message, lemma := "", range, edit := some { range, newText := e.newText }
         gain := e.gain, saved := e.saved : Finding }
+    let findings := findings ++ r.repeatedGoals.map fun f =>
+      { rule := "repeatedGoal", message := f.message, lemma := "", range := map.utf8RangeToLspRange f.range
+        edit := none }
     IO.FS.writeFile (dir / "result.json")
       (toJson ({ findings, elabErrors := r.errors.size, steps := some r.steps, decls := some r.decls,
                  heartbeats := some r.heartbeats } : Report)).compress
@@ -954,20 +957,22 @@ private unsafe def answer (slot : Build.Slot) (w : Workspace) (m : Name) (req : 
   let compress := (req.getObjValAs? Bool "compress").toOption.getD false
   let layout := (req.getObjValAs? Bool "layout").toOption.getD false
   let propose := (req.getObjValAs? String "propose").toOption.getD ""
-  -- The step contractions depend on their proposer: its command and the rules and tables it reads.
-  let pairs ← if !compress then pure "" else do
+  -- Tactic rewrites depend on the proposer and the rules and tables it reads.
+  let pairs ← if !tactics then pure "" else do
     let vars := ["LEANPERF_PAIR_MODEL", "LEANPERF_PAIR_NEXT", "LEANPERF_PAIR_DICT", "LEANPERF_PAIR_TABLE",
       "LEANPERF_PAIR_URL", "LEANPERF_PAIR_DICT_N", "LEANPERF_PAIR_DICT_MIN"]
     let values : List (Option String) ← vars.mapM fun v => (IO.getEnv v : IO (Option String))
     let checkout := (← IO.appPath).parent >>= (·.parent) >>= (·.parent) >>= (·.parent)
-    let files : List String := values.filterMap id ++
-      (checkout.map fun r => [(r / "data" / "contractions.jsonl").toString]).getD []
+    let speed ← IO.getEnv "LEANPERF_SPEED_DICT"
+    let files : List String := (values.filterMap id).filter (·.endsWith ".jsonl") ++ speed.toList ++
+      (checkout.map fun r => [(r / "data" / "contractions.jsonl").toString,
+        (r / "data" / "speedups.jsonl").toString]).getD []
     let contents ← files.mapM fun (f : String) => do
-      if f.endsWith ".jsonl" && (← System.FilePath.pathExists f) then return hash (← IO.FS.readFile f) else return (0 : UInt64)
-    pure s!"-pairs{hash (values, contents)}"
+      if !f.isEmpty && (← System.FilePath.pathExists f) then return hash (← IO.FS.readFile f) else return (0 : UInt64)
+    pure s!"-pairs{hash (values, speed, contents)}"
   let tacticReport := w.cache / "tactics" /
     s!"{job.dir.fileName.get!}-{minSaving}-{shorter}-{compress}{if layout then "-layout" else ""}{if propose.isEmpty then "" else s!"-propose{hash propose}"}{pairs}.json"
-  let cacheTactics := tactics && !checking && saved
+  let cacheTactics := tactics && !checking && saved && (← IO.getEnv "LEANPERF_PAIR_LOG").isNone
   if cacheTactics && (← tacticReport.pathExists) then return ← Build.readJson tacticReport
   if saved && !raw && (← resultFile.pathExists) then
     return toJson (← projectReport w m job.dir w.sigs[m]! (← Build.readJson resultFile))

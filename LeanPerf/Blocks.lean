@@ -1,6 +1,7 @@
 import LeanPerf.Edit
 import LeanPerf.Replay
 import LeanPerf.Steps
+import LeanPerf.StepProposer
 import LeanPerf.Prune
 
 /-!
@@ -289,44 +290,6 @@ private def pairCandidates (input : String) (a b : Syntax) (ta tb : String) : Ar
     out := out.push s!"exact {(ta.drop 5).trimAsciiStart} ({(tb.drop 5).trimAsciiStart})"
   return out.qsort (·.utf8ByteSize < ·.utf8ByteSize)
 
-/-- The goal a run starts from, as the infoview prints it; empty when it cannot be printed. -/
-private def goalText (map : FileMap) (r : Run) : IO String := do
-  let some decl := r.mctx.findDecl? r.goal | return ""
-  try
-    Replay.inFile map r.ci decl.lctx do
-      setMCtx r.mctx
-      return toString (← ppGoal r.goal)
-  catch _ => return ""
-
-/-- Candidates from the command `model` (see scripts/pair-dict), given the theorem, the steps before
-    the window, the goal where the window starts and its steps; none when it fails. -/
-private def modelCandidates (model statement : String) (previous : Array String) (goal : String)
-    (steps : Array String) : IO (Array String) := do
-  try
-    let child ← IO.Process.spawn
-      { cmd := "sh", args := #["-c", model], stdin := .piped, stdout := .piped, stderr := .null }
-    let req := Json.mkObj [("statement", statement), ("previous", toJson previous), ("goal", goal),
-      ("steps", toJson steps), ("first", toJson (steps[0]?.getD "")), ("second", toJson (steps[1]?.getD ""))]
-    let child ← do
-      let (stdin, child) ← child.takeStdin
-      stdin.putStr req.compress
-      stdin.flush
-      pure child
-    let out ← IO.asTask child.stdout.readToEnd
-    let _ ← child.wait
-    let some text := (out.get).toOption | return #[]
-    match Json.parse text >>= (·.getObjValAs? (Array String) "candidates") with
-    | .ok cs => return cs
-    | .error _ => return #[]
-  catch _ => return #[]
-
-/-- `scripts/pair-dict` of the checkout that this program was built in, quoted for `sh`, if it is there. -/
-private def defaultProposer : IO (Option String) := do
-  let some root := (← IO.appPath).parent >>= (·.parent) >>= (·.parent) >>= (·.parent) | return none
-  let script := root / "scripts" / "pair-dict"
-  unless ← script.pathExists do return none
-  return some ("'" ++ script.toString.replace "'" "'\\''" ++ "'")
-
 /-- A peephole pass: adjacent steps that one step does the work of. In every tactic sequence that
     proves a proposition, a window of two single-line steps, and of three where two give nothing,
     is tried against `pairCandidates` (for two) and the proposer's candidates, such as the dictionary
@@ -339,12 +302,7 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree)
     (maxSteps : Nat := 24) (maxChecks : Nat := 40) (statement := "") (width := 100) (spent : Nat := 0) :
     IO (Array Edit) := do
   let runs := runsByRange tree
-  -- A proposer finds steps that no fixed rule knows: the command LEANPERF_PAIR_MODEL names, none
-  -- when it is empty, and else the dictionary of LeanPerf's checkout (scripts/pair-dict).
-  let model ← match ← IO.getEnv "LEANPERF_PAIR_MODEL" with
-    | some "" => pure none
-    | some m => pure (some m)
-    | none => defaultProposer
+  let model ← StepProposer.command
   let debug ← debugging "pair"
   let trace (what : String) : IO Unit := do
     if debug then IO.eprintln s!"contractPair: {what}"; (← IO.getStderr).flush
@@ -410,10 +368,10 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree)
         let fixed := if k == 2 then pairCandidates input win[0]!.1 win[1]!.1 texts[0]! texts[1]! else #[]
         trace s!"  window {" / ".intercalate (texts.toList.map fun t => (t.take 50).toString)}"
         let goal ← match model, ga with
-          | some _, some g => goalText map g
+          | some _, some g => StepProposer.goalText map g.ci g.mctx g.goal
           | _, _ => pure ""
         let proposed ← match model with
-          | some m => modelCandidates m statement previous goal texts
+          | some m => StepProposer.modelCandidates m statement previous goal texts
           | none => pure #[]
         let cands := (fixed ++ proposed.filter (!fixed.contains ·)).qsort (·.utf8ByteSize < ·.utf8ByteSize)
         for c in cands do

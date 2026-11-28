@@ -1,11 +1,13 @@
-"""A dictionary of step contractions, learned from examples the way a dictionary coder learns its
+"""A dictionary of tactic rewrites, learned from examples the way a dictionary coder learns its
 phrases: each checked contraction of two steps into one is generalized into a template, and a
 template's support is the number of examples it reproduces.
 
-    python3 -I templates.py OUT.jsonl EXAMPLES.jsonl...
+    python3 -I templates.py [--kind speed] OUT.jsonl EXAMPLES.jsonl...
 
 EXAMPLES are {steps, merged} lines (pairs21.py, LEANPERF_PAIR_LOG), of two or three steps, the
-windows of the peephole pass `contractPair`. A template is found by
+windows of the peephole pass `contractPair`. With --kind speed, learn from examples marked
+{"kind": "speed"} with one step, and rank by total raw heartbeats saved.
+A template is found by
 anti-unification. The longest balanced token spans that the merged step copies from the steps become
 holes `$k`, which match any balanced span and must match the same text wherever they recur. The
 other identifiers and terms of the steps become wildcards `$_`. Tactic names and keywords stay
@@ -17,6 +19,7 @@ gives `have $_ := $0  /  grind  ->  grind [$0]`. scripts/pair-dict proposes the 
 templates for the steps LeanPerf asks about, and Lean checks each one, so a template that is too
 general only costs a check.
 """
+import argparse
 import json
 import re
 import sys
@@ -48,6 +51,15 @@ def tokens(text):
         if m.lastgroup != "ws":
             out.append((m.group(0), m.start(), m.end()))
     return out
+
+
+def head(text, speed):
+    """The first token used to index examples and look up templates."""
+    if speed:
+        ts = tokens(text)
+        return ts[0][0] if ts else ""
+    words = text.split()
+    return words[0] if words else ""
 
 
 def literal(tok):
@@ -243,16 +255,22 @@ def norm(s):
 
 
 def main():
-    out_path, files = sys.argv[1], sys.argv[2:]
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--kind", choices=("speed",))
+    ap.add_argument("out_path")
+    ap.add_argument("files", nargs="+")
+    a = ap.parse_args()
+    speed = a.kind == "speed"
     examples = []
-    for f in files:
+    for f in a.files:
         for line in open(f):
             e = json.loads(line)
-            if len(e.get("steps", [])) in (2, 3) and e.get("merged"):
-                examples.append((e["steps"], e["merged"]))
+            is_speed = e.get("kind") == "speed"
+            if is_speed == speed and len(e.get("steps", [])) in ((1,) if speed else (2, 3)) and e.get("merged"):
+                examples.append((e["steps"], e["merged"], e.get("saved")))
     templates = {}
     origin = defaultdict(set)
-    for n, (steps, merged) in enumerate(examples):
+    for n, (steps, merged, _) in enumerate(examples):
         t = learn(steps, merged)
         if t is None:
             continue
@@ -261,14 +279,14 @@ def main():
         origin[k].add(n)
     # Support: the examples a template reproduces, found among those with the same tactic names.
     heads = defaultdict(list)
-    for n, (steps, _) in enumerate(examples):
-        heads[tuple(s.split()[0] if s.split() else "" for s in steps)].append(n)
+    for n, (steps, _, _) in enumerate(examples):
+        heads[tuple(head(s, speed) for s in steps)].append(n)
     support = {}
     for k, t in templates.items():
         h = tuple(p[0][1] if p and p[0][0] == "l" else "" for p in t[0])
         hits = set()
         for n in heads.get(h, []):
-            steps, merged = examples[n]
+            steps, merged, _ = examples[n]
             if any(norm(x) == norm(merged) for x in instances(t, steps)):
                 hits.add(n)
         support[k] = hits | origin[k]
@@ -277,12 +295,19 @@ def main():
     for k, hits in support.items():
         if len(hits) >= 2 or (hits - origin[k]):
             covered |= hits
-    rows = sorted(templates, key=lambda k: -len(support[k]))
-    with open(out_path, "w") as f:
+    # Rules that Lean measured, in a project, as no slower than the steps come first: the examples
+    # mined from history were never timed.
+    measured = {k: sum(1 for n in hits if examples[n][2] is not None) for k, hits in support.items()}
+    saved = {k: sum(examples[n][2] or 0 for n in hits) for k, hits in support.items()}
+    if speed:
+        rows = sorted(templates, key=lambda k: (-saved[k], -len(support[k])))
+    else:
+        rows = sorted(templates, key=lambda k: (-measured[k], -len(support[k]), -saved[k]))
+    with open(a.out_path, "w") as f:
         for k in rows:
             pats, out = templates[k]
-            f.write(json.dumps({"patterns": pats, "merged": out, "support": len(support[k])},
-                               ensure_ascii=False) + "\n")
+            f.write(json.dumps({"patterns": pats, "merged": out, "support": len(support[k]),
+                                "measured": measured[k], "saved": saved[k]}, ensure_ascii=False) + "\n")
     multi = sum(1 for k in rows if len(support[k]) >= 2)
     print(f"{len(examples)} examples, {len(templates)} templates, {multi} with support of 2 or more; "
           f"{len(covered)} examples ({len(covered) / max(1, len(examples)):.0%}) reproduced by a "

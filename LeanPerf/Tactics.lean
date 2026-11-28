@@ -13,6 +13,7 @@ import LeanPerf.Redundant
 import LeanPerf.Prune
 import LeanPerf.Cut
 import LeanPerf.Reprove
+import LeanPerf.RepeatedGoal
 import LeanPerf.Signature
 
 /-!
@@ -182,15 +183,35 @@ def placeAt (text : String) (col : Nat) : String :=
     "\n".intercalate (first :: rest.map fun l => if l.trimAscii.isEmpty then l else pad ++ l)
   | _ => text
 
-def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : Nat) (bytes : Bool) :
-    IO (Array Edit) := do
+/-- Ask the proposer for one-step replacements for this tactic occurrence. -/
+private def speedCandidates (model : String) (map : FileMap) (statement : String) (s : Site) :
+    IO (Array String) := do
+  let some (ci, mctx, g) := s.runs[0]? | return #[]
+  let kinds := Steps.tacticKinds ci.env
+  let single (text : String) :=
+    match Parser.runParserCategory ci.env `tactic text "<leanperf>" with
+    | .ok stx => Steps.count kinds stx == 1
+    | .error _ => false
+  if !single s.text then return #[]
+  let goal ← StepProposer.goalText map ci mctx g
+  let cs ← StepProposer.modelCandidates model statement #[] goal #[s.text] (kind := some "speed")
+  return cs.filter fun c => c != s.text && single c
+
+/-- Find cheaper replacements for individual tactics by replaying fixed and learned candidates. -/
+def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : Nat) (bytes : Bool)
+    (statement := "") : IO (Array Edit) := do
+  let model ← StepProposer.command
+  let log ← IO.getEnv "LEANPERF_PAIR_LOG"
   let mut edits := #[]
-  for s in sites input tree (fun text => !(candidates text).isEmpty) do
+  for s in sites input tree (fun text => model.isSome || !(candidates text).isEmpty) do
     if s.text.contains "/-" || s.text.contains "--" then continue
+    let fixed := candidates s.text
+    let proposed ← model.elim (pure #[]) fun m => speedCandidates m map statement s
+    if fixed.isEmpty && proposed.isEmpty then continue
     let some (base, ref, hints) ← trySite map s s.text 0 none | continue
     if base < minSaving then continue
     let mut best : Option (String × Nat) := none
-    let mut queue := candidates s.text ++ hints
+    let mut queue := (proposed.filter (!fixed.contains ·)).reverse ++ fixed ++ hints
     let mut tried : Array String := #[]
     while let some c := queue.back? do
       queue := queue.pop
@@ -207,6 +228,10 @@ def tacticEdits (input : String) (map : FileMap) (tree : InfoTree) (minSaving : 
       else if cost < base && cost + minSaving ≤ base && best.all (cost < ·.2) then
         best := some (c, cost)
     if let some (c, cost) := best then
+      if let some path := log then
+        let h ← IO.FS.Handle.mk path .append
+        h.putStrLn (Json.mkObj [("kind", "speed"), ("steps", toJson #[s.text]), ("merged", c),
+          ("before", toJson base), ("after", toJson cost)]).compress
       edits := edits.push {
         rule := "fasterTactic"
         message := s!"{s.text.take 60} → {c.take 60}: {base / 1000} → {cost / 1000} heartbeats"
@@ -364,7 +389,7 @@ def fewerSteps (input : String) (cmd : Syntax) (pctx : Parser.ParserModuleContex
 private def ofLsp (map : FileMap) (rule message : String) (e : Lsp.TextEdit) : Edit :=
   { rule, message, range := map.lspRangeToUtf8Range e.range, newText := e.newText }
 
-/-- The theorem of `cmd` up to its proof, for a model that proposes contractions. -/
+/-- The theorem of `cmd` up to its proof, for a proposer of tactic rewrites. -/
 private def statementOf (input : String) (cmd : Syntax) : String :=
   match Signature.asTheorem? cmd, cmd.getPos? (canonicalOnly := true) with
   | some thm, some p => match thm[1][3].getPos? (canonicalOnly := true) with
@@ -397,7 +422,8 @@ private def commandEdits (on : String → Bool) (e : Elaborated) (minSaving : Na
   unless cut.isEmpty do out := out ++ (← Cut.edits e cut)
   let redundant := Redundant.rules.filter on
   for t in e.trees do
-    if on "fasterTactic" then out := out ++ (← tacticEdits input map t minSaving bytes)
+    if on "fasterTactic" then
+      out := out ++ (← tacticEdits input map t minSaving bytes (statement := statementOf input cmd))
     if on "shorterSimp" then out := out ++ (← simpEdits input map t)
     if on "contractPair" then
       out := out ++ (← Blocks.contractPairs input map t (statement := statementOf input cmd) (spent := e.spent))
@@ -434,6 +460,7 @@ private def overrideEdits (on : String → Bool) (e : Elaborated) : IO (Array Ed
 structure Result where
   /-- Edits with byte ranges of the module's text. -/
   edits : Array Edit := #[]
+  repeatedGoals : Array RepeatedGoal.Report := #[]
   errors : Array String := #[]
   /-- The tactic steps (`Steps.count`) and declarations of the module as it was read. -/
   steps : Nat := 0
@@ -458,6 +485,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
   let mut ps := ps0
   let mut res : Result := {}
   let mut localProofs : ProofCompression.Index := {}
+  let mut repeatedGoals : RepeatedGoal.Groups := {}
+  let repeated := enabled "repeatedGoal"
   let mut records : Array Propose.Record := #[]
   let lints := Lints.catalog.filter (enabled ·.name)
   let fold := enabled "foldHelper"
@@ -511,6 +540,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         let el : Elaborated := { input, map := ictx.fileMap, fileName, cmd, pctx, ctx, before, after, spent
                                  trees := after.infoState.trees.toArray.map (Replay.withEnv before.env) }
         let mut mine ← commandEdits enabled el minSaving bytes instances
+        if repeated then repeatedGoals ← RepeatedGoal.scan el repeatedGoals
         -- `reuseProof` also offers the theorems of the module proved so far.
         if let some imports := compression then
           let mut names : NameSet := {}
@@ -535,6 +565,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           mine := kept.map (mine[·]!)
         res := { res with edits := res.edits ++ mine }
       s := { after with infoState := { enabled := needInfo } }
+  if repeated then
+    res := { res with repeatedGoals := ← RepeatedGoal.reports ictx.fileMap repeatedGoals }
   -- Helpers fold into their users once the whole module is elaborated. When a group fails, each
   -- of its helpers is tried alone, largest first; the next round can fold the rest.
   if enabled "foldHelper" then

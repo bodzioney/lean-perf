@@ -37,9 +37,14 @@ def main():
     url = os.environ.get("LEANPERF_PAIR_URL", "http://127.0.0.1:8090/v1/chat/completions")
     samples = int(os.environ.get("LEANPERF_PAIR_SAMPLES", "6"))
     steps = req.get("steps") or [req["first"], req["second"]]
+    speed = req.get("kind") == "speed"
     user = pairprompt.message(req.get("statement", ""), req.get("previous", []), steps,
                               req.get("goal", "") if os.environ.get("LEANPERF_PAIR_GOAL", "1") != "0" else "")
-    messages = [{"role": "system", "content": pairprompt.SYSTEM}, {"role": "user", "content": user}]
+    system = pairprompt.SYSTEM
+    if speed:
+        system = ("You speed up Lean 4 tactic proofs. Replace the given tactic with one that "
+                  "leaves the same goals and elaborates faster. Answer with the tactic alone.")
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     temps = [0.0] + [0.8] * (samples - 1)
     with ThreadPoolExecutor(len(temps)) as pool:
         answers = list(pool.map(lambda t: complete(url, messages, t), temps))
@@ -49,7 +54,7 @@ def main():
             continue
         a = a.strip().strip("`").strip()
         # One step on one line; LeanPerf keeps it if it has fewer steps than the ones it replaces.
-        if a and "\n" not in a and not pairprompt.glued(steps, a) and a not in out:
+        if a and "\n" not in a and (speed or not pairprompt.glued(steps, a)) and a not in out:
             out.append(a)
     json.dump({"candidates": out}, sys.stdout)
 

@@ -1,0 +1,23 @@
+{"patterns": [[["l", "nlinarith"], ["h", 0]]], "merged": [["l", "linarith", ""], ["h", 0, " "]], "support": 2, "measured": 0, "saved": 0}
+{"patterns": [[["l", "erw"], ["h", 0]]], "merged": [["l", "rw", ""], ["h", 0, " "]], "support": 2, "measured": 0, "saved": 0}
+{"patterns": [[["l", "norm_num"]]], "merged": [["l", "simp", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "norm_num"], ["h", 0]]], "merged": [["l", "simp", ""], ["h", 0, " "]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "nlinarith"]]], "merged": [["l", "linarith", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "nlinarith"], ["l", "only"], ["h", 0]]], "merged": [["l", "linarith", ""], ["l", "only", " "], ["h", 0, " "]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "nlinarith"]]], "merged": [["l", "positivity", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "linarith"]]], "merged": [["l", "assumption", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "linarith"], ["w"]]], "merged": [["l", "assumption", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "linarith"]]], "merged": [["l", "omega", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "simp"], ["h", 0]]], "merged": [["l", "rw", ""], ["h", 0, " "]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "simp"], ["l", "only"], ["h", 0]]], "merged": [["l", "rw", ""], ["h", 0, " "]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "simp_rw"], ["h", 0]]], "merged": [["l", "rw", ""], ["h", 0, " "]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "aesop"]]], "merged": [["l", "simp_all", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "aesop"]]], "merged": [["l", "simp", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "grind"]]], "merged": [["l", "omega", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "grind"]]], "merged": [["l", "linarith", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "grind"]]], "merged": [["l", "positivity", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "grind"]]], "merged": [["l", "simp_all", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "grind"]]], "merged": [["l", "simp", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "decide"]]], "merged": [["l", "rfl", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "simp_all"]]], "merged": [["l", "simp", ""]], "support": 1, "measured": 0, "saved": 0}
+{"patterns": [[["l", "field_simp"]]], "merged": [["l", "simp", ""]], "support": 1, "measured": 0, "saved": 0}
