@@ -54,6 +54,8 @@ structure Analysis where
   /-- The tactic steps, declarations and raw heartbeats of the file as it was read, when the pass
       counted them. -/
   steps : Option (Nat × Nat × Nat) := none
+  /-- Its costliest commands: first line, line number, raw heartbeats, milliseconds. -/
+  costly : Array (String × Nat × Nat × Nat) := #[]
 
 /-- A pass: analyze a file (optionally unsaved text), check a candidate text, and shut down. -/
 structure Analyzer where
@@ -211,7 +213,8 @@ def elaboratedAnalyzer (root : FilePath) (paths : Array FilePath) (general := tr
       let steps := match r.getObjValAs? Nat "steps", r.getObjValAs? Nat "decls" with
         | .ok s, .ok d => some (s, d, (r.getObjValAs? Nat "heartbeats").toOption.getD 0)
         | _, _ => none
-      return { findings, skipped := (r.getObjValAs? Nat "skippedCommands").toOption.getD 0, steps }
+      let costly := (r.getObjValAs? (Array (String × Nat × Nat × Nat)) "costly").toOption.getD #[]
+      return { findings, skipped := (r.getObjValAs? Nat "skippedCommands").toOption.getD 0, steps, costly }
     check := fun path text => do
       let r ← request [("path", toJson path.toString), ("text", toJson text), ("check", true)]
       IO.ofExcept (r.getObjValAs? (Array String) "errors")
@@ -453,6 +456,8 @@ structure Args where
   cosmetic := false
   /-- `--count`: elaborate and count, with no lint. -/
   count := false
+  /-- With `--count`, how many of the costliest declarations to list. -/
+  top : Nat := 0
   /-- With `--stage`, the stages whose proof lints run. -/
   stages : List Lints.Stage := []
   /-- With `--root`, the theorems the project is for: `--unused` deletes every theorem they do not need. -/
@@ -494,7 +499,8 @@ A Lean proof linter, batch rewriter and LSP server.
   --cosmetic       with --compress, also the lints that only save bytes, such as shorter names
   --stage S,…      the proof lints of these pipeline stages: cut (delete what is not needed) and
                    optimize (rewrite what remains: faster, then fewer steps, then fewer bytes)
-  --count          elaborate the files and report their tactic steps, declarations and heartbeats
+  --count          elaborate the files and report their tactic steps, declarations and heartbeats;
+                   with --top N, list the N declarations that take longest to elaborate
   --unused         delete theorems that nothing else in the project mentions, reading only
                    source text; run from the project root
   --root T,…       with --unused or --golf, the theorems the project is for: delete every theorem
@@ -532,6 +538,7 @@ def parseArgs (argv : List String) : Except String Args := do
     | "--tactics" => a := { a with tactics := true, speed := true }
     | "--cosmetic" => a := { a with cosmetic := true }
     | "--count" => a := { a with count := true, tactics := true }
+    | "--top" => let (v, r) ← take; rest := r; a := { a with top := v.toNat! }
     | "--root" => let (v, r) ← take; rest := r; a := { a with roots := a.roots ++ (v.splitOn ",").toArray }
     | "--stage" =>
       let (v, r) ← take
@@ -618,6 +625,7 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
   let mut count := 0
   let mut skipped := 0
   let mut counted : Option (Nat × Nat × Nat) := none
+  let mut costly : Array (String × String × Nat × Nat × Nat) := #[]
   let mut pending := #[]
   for path in paths do
     let lbl ← label path
@@ -627,6 +635,7 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
       let r ← an.analyze path (some text)
       let r := { r with findings := r.findings.filter (args.rules.contains ·.rule) }
       skipped := skipped + r.skipped
+      costly := costly ++ r.costly.map fun (t, l, h, ms) => (lbl, t, l, h, ms)
       if let some (s, d, h) := r.steps then
         let (s0, d0, h0) := counted.getD (0, 0, 0)
         counted := some (s0 + s, d0 + d, h0 + h)
@@ -660,6 +669,12 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
         catch e => IO.eprintln s!"{← label path}: {e}"; failed := failed + 1
   if let some (s, d, h) := counted then
     IO.eprintln s!"counted: {s} tactic steps, {d} declarations, {h / 1000} heartbeats before the edits"
+  -- A profile: the declarations that take longest to elaborate, with the kernel's check.
+  if args.top > 0 then
+    let top := (costly.qsort (·.2.2.2.2 > ·.2.2.2.2)).extract 0 args.top
+    IO.println s!"{"ms".pushn ' ' 6}{"heartbeats".pushn ' ' 2}declaration"
+    for (f, t, l, h, ms) in top do
+      IO.println s!"{(toString ms).pushn ' ' (8 - min 8 (toString ms).length)}{(toString (h / 1000)).pushn ' ' (12 - min 12 (toString (h / 1000)).length)}{f}:{l}: {t}"
   IO.eprintln s!"{count} edits, {skipped} unparsed commands, {failed} failed files"
   return if failed > 0 then 1 else 0
 

@@ -466,6 +466,9 @@ structure Result where
   decls : Nat := 0
   /-- The raw heartbeats its commands took to elaborate, with info trees when a lint reads them. -/
   heartbeats : Nat := 0
+  /-- Its most expensive commands: the first line, the line number, raw heartbeats and milliseconds of
+      elaboration, which include the kernel's check. -/
+  costly : Array (String × Nat × Nat × Nat) := #[]
   deriving Inhabited
 
 /-- Elaborate `input` on top of `env` (its imports), collecting the edits of the lints that
@@ -519,6 +522,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
     if parseOnly && declarationLike input cmd then continue
     let before := { s with messages := {}, infoState := { enabled := needInfo } }
     let h0 ← IO.getNumHeartbeats
+    let t0 ← IO.monoMsNow
     match ← ((Command.elabCommandTopLevel cmd).run ctx |>.run before).toIO' with
     | .error e =>
       -- Without the declarations, a command that names one fails; parsing does not need it.
@@ -527,7 +531,18 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
     | .ok ((), after) =>
       -- What the command cost to elaborate bounds what replaying its steps may cost.
       let spent := (← IO.getNumHeartbeats) - h0
+      let ms := (← IO.monoMsNow) - t0
       res := { res with heartbeats := res.heartbeats + spent }
+      -- The costliest commands of the module, for a profile.
+      if !parseOnly && ms ≥ 50 then
+        let some r := cmd.getRange? (canonicalOnly := true) | pure ()
+        -- The declaration's name, else the command's first line.
+        let label := match cmd.find? (·.isOfKind ``Parser.Command.declId) with
+          | some d => d[0].getId.toString
+          | none => ((String.Pos.Raw.extract input r.start r.stop).splitOn "\n").headD "" |>.trimAscii.toString
+        let costly := (res.costly.push ((label.take 100).toString,
+          (ictx.fileMap.toPosition r.start).line, spent, ms)).qsort (·.2.2.2 > ·.2.2.2)
+        res := { res with costly := costly.extract 0 50 }
       if proposer.isSome || fold then
         records := records.push { cmd, ctx, before, after := if after.messages.hasErrors then before else after
                                   heartbeats := spent }
