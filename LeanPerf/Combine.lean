@@ -71,10 +71,10 @@ private def sameDecls (before after new : Environment) (dropping : Bool) : IO Bo
 /-- The indices of `edits` to keep for `cmd`: the selected edits, or the largest group found by
     splitting them when they fail together. A group fails when the command does not elaborate with
     it, declares something else, or takes more heartbeats to elaborate than the original command
-    (plus `slack`): LeanPerf never makes a proof slower. -/
+    (beyond `Steps.tolerance`): LeanPerf never makes a proof slower. -/
 def check (input : String) (map : FileMap) (cmd : Syntax) (pctx : Parser.ParserModuleContext)
     (ctx : Command.Context) (before after : Command.State) (edits : Array Edit) (shorter : Bool)
-    (trials := 7) (slack : Nat := 1000) : IO (Array Nat) := do
+    (trials := 7) : IO (Array Nat) := do
   let chosen := select edits shorter
   if chosen.isEmpty then return chosen
   let some cr := cmd.getRange? | return #[]
@@ -99,7 +99,7 @@ def check (input : String) (map : FileMap) (cmd : Syntax) (pctx : Parser.ParserM
     let some (s, cost) ← elabWith group | return false
     if debug then
       IO.eprintln s!"combine {group.toList.map (edits[·]!.rule)}: {base} → {cost} raw heartbeats"
-    if cost > base + slack then return false
+    if cost > base + (← Steps.tolerance base) then return false
     sameDecls before.env after.env s.env (group.any (dropsInstances edits[·]!))
   if ← works chosen then return chosen
   let mut accepted := #[]

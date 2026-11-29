@@ -86,35 +86,35 @@ private def elabAll (text : String) (ctx : Command.Context) (before : Command.St
     return s!"{m.pos.line}:{m.pos.column}: {← m.data.toString}"
   return if errs.isEmpty then .ok s else .error errs
 
-/-- Elaborate `text` in place of commands that took `before` to `after`. `none` when the theorems
-    in `keep` have the statements they had, no other constant is new, and no proof has `sorry` or
-    an axiom beyond Lean's standard ones that the original does not use; otherwise what is wrong,
-    for the proposer. -/
-def verify (text : String) (ctx : Command.Context) (before after : Command.State)
-    (keep : Array Name) (docs := false) (budget : Option Nat := none) : IO (Option (Array String)) := do
+/-- Elaborate `text` in place of commands that took `before` to `after`. The raw heartbeats it took
+    when the theorems in `keep` have the statements they had, no other constant is new, no proof
+    has `sorry` or an axiom beyond Lean's standard ones that the original does not use, and it fits
+    `budget`; otherwise what is wrong, for the proposer. -/
+def verifyCost (text : String) (ctx : Command.Context) (before after : Command.State)
+    (keep : Array Name) (docs := false) (budget : Option Nat := none) : IO (Except (Array String) Nat) := do
   let h0 ← IO.getNumHeartbeats
   let s ← match ← elabAll text ctx before with
     | .ok s => pure s
-    | .error errs => return some errs
+    | .error errs => return .error errs
   let used := (← IO.getNumHeartbeats) - h0
   if let some b := budget then
     if used > b then
-      return some #[s!"it elaborates in {used / 1000} heartbeats, more than twice the original; find a faster proof"]
+      return .error #[s!"it elaborates in {used / 1000} heartbeats, more than the original's {b / 1000}; find a faster proof"]
   let original := after.env.constants.map₂
   for (n, info') in s.env.constants.map₂.toList do
     if before.env.contains n || Replay.generated n then continue
     unless original.contains n do
-      return some #[s!"`{n}` is new; declare no names besides the original ones"]
+      return .error #[s!"`{n}` is new; declare no names besides the original ones"]
     if let .thmInfo t := info' then
-      if t.value.hasSorry then return some #[s!"the proof of `{n}` uses `sorry`"]
+      if t.value.hasSorry then return .error #[s!"the proof of `{n}` uses `sorry`"]
   for n in keep do
     let some info := after.env.find? n | continue
-    let some info' := s.env.find? n | return some #[s!"`{n}` is no longer declared; keep it"]
+    let some info' := s.env.find? n | return .error #[s!"`{n}` is no longer declared; keep it"]
     unless info.type.equal info'.type && info.levelParams == info'.levelParams do
-      return some #[s!"the statement of `{n}` changed; keep it exactly as it is"]
-    unless info' matches .thmInfo _ do return some #[s!"`{n}` must stay a theorem"]
+      return .error #[s!"the statement of `{n}` changed; keep it exactly as it is"]
+    unless info' matches .thmInfo _ do return .error #[s!"`{n}` must stay a theorem"]
     if docs && (← findDocString? after.env n) != (← findDocString? s.env n) then
-      return some #[s!"keep the docstring of `{n}` as it is"]
+      return .error #[s!"keep the docstring of `{n}` as it is"]
   let axioms (env : Environment) (n : Name) := (collectAxioms (m := CoreM) n).toIO'
     { fileName := ctx.fileName, fileMap := ctx.fileMap } { env }
   -- Lean's three standard axioms are always allowed; any other, such as `sorryAx` or
@@ -122,10 +122,17 @@ def verify (text : String) (ctx : Command.Context) (before after : Command.State
   let standard := [``propext, ``Classical.choice, ``Quot.sound]
   for n in keep do
     let some (old, new) ← (try pure (some (← axioms after.env n, ← axioms s.env n)) catch _ => pure none)
-      | return some #["cannot check the axioms"]
+      | return .error #["cannot check the axioms"]
     let extra := new.filter fun a => !old.contains a && !standard.contains a
-    unless extra.isEmpty do return some #[s!"the proof uses axioms the original does not: {extra.toList}"]
-  return none
+    unless extra.isEmpty do return .error #[s!"the proof uses axioms the original does not: {extra.toList}"]
+  return .ok used
+
+/-- `verifyCost` without the cost: none when the text passes, else what is wrong. -/
+def verify (text : String) (ctx : Command.Context) (before after : Command.State)
+    (keep : Array Name) (docs := false) (budget : Option Nat := none) : IO (Option (Array String)) := do
+  match ← verifyCost text ctx before after keep docs budget with
+  | .ok _ => return none
+  | .error errs => return some errs
 
 /-- The start of the line at or before byte `i`. A newline byte never occurs inside a character. -/
 private def lineStart (bytes : ByteArray) (i : Nat) : Nat := Id.run do
@@ -178,7 +185,7 @@ def span (input : String) (records : Array Record) (a b : Nat) : Option Syntax.R
     it took. `first?` is the proposer's answer to the first round, when it is already known. -/
 def rewrite? (input : String) (records : Array Record) (a b : Nat) (keep free : Array Name)
     (proposer : String) (rounds := 3) (minBytes := 160) (first? : Option (Array String) := none)
-    (slack := 2000000) : IO (Option (Syntax.Range × String × Nat)) := do
+    : IO (Option (Syntax.Range × String × Nat)) := do
   let some first := records[a]? | return none
   let some last := records[b]? | return none
   let some ⟨start, stop⟩ := span input records a b | return none
@@ -190,30 +197,40 @@ def rewrite? (input : String) (records : Array Record) (a b : Nat) (keep free : 
     for p in ← premisesOf last.after.env scope first.ctx n do
       unless premises.contains p do premises := premises.push p
   let context := contextOf input start
+  -- What the original costs, elaborated as the candidates are: none may be slower.
+  let h0 ← IO.getNumHeartbeats
+  let .ok _ ← elabAll text first.ctx first.before | return none
+  let base := (← IO.getNumHeartbeats) - h0
+  let budget := base + (← Steps.tolerance base)
   let mut failures : Array Json := #[]
   for round in [:rounds] do
     let req := request first.ctx.fileName text keep free context premises round failures
     let answer ← match round, first? with
       | 0, some cs => pure cs
       | _, _ => ask proposer req
-    let candidates := answer.map (·.trimAscii.toString)
-    let shorter := (candidates.filter (·.utf8ByteSize < text.utf8ByteSize)).qsort
-      (·.utf8ByteSize < ·.utf8ByteSize)
-    if shorter.isEmpty then return none
+    let candidates := (answer.map (·.trimAscii.toString)).filter (· != text)
+    if candidates.isEmpty then return none
     failures := #[]
-    for c in shorter do
+    -- Of the candidates that pass and are no slower, the one worth the most: faster, then shorter.
+    let mut best : Option (String × Int × Nat) := none
+    for c in candidates do
       -- A single command's docstring is outside the text; a group's are inside it.
-      let budget := 2 * ((records.extract a (b + 1)).foldl (· + ·.heartbeats) 0) + slack
-      match ← verify c first.ctx first.before last.after keep (docs := a != b) (budget := some budget) with
-      | none =>
-        -- Accepted rewrites are training data for a proposer of one's own.
-        if let some log ← IO.getEnv "LEANPERF_PROPOSE_LOG" then
-          let h ← IO.FS.Handle.mk log .append
-          h.putStrLn (Json.mkObj [("file", first.ctx.fileName), ("before", text), ("after", c),
-            ("keep", toJson (keep.map toString)), ("free", toJson (free.map toString)),
-            ("rounds", toJson (round + 1))]).compress
-        return some (⟨start, stop⟩, c, round + 1)
-      | some errs => failures := failures.push (Json.mkObj [("candidate", c), ("errors", toJson errs)])
+      match ← verifyCost c first.ctx first.before last.after keep (docs := a != b) (budget := some budget) with
+      | .ok used =>
+        let w := Steps.worth ((base : Int) - used) 0 ((text.utf8ByteSize : Int) - c.utf8ByteSize)
+        if w ≤ 0 then
+          failures := failures.push (Json.mkObj [("candidate", c), ("errors", toJson #[
+            s!"it passes, but is neither faster nor shorter: {used / 1000} heartbeats against the original's {base / 1000}"])])
+        else if best.all (·.2.1 < w) then best := some (c, w, used)
+      | .error errs => failures := failures.push (Json.mkObj [("candidate", c), ("errors", toJson errs)])
+    if let some (c, _, used) := best then
+      -- Accepted rewrites are training data for a proposer of one's own.
+      if let some log ← IO.getEnv "LEANPERF_PROPOSE_LOG" then
+        let h ← IO.FS.Handle.mk log .append
+        h.putStrLn (Json.mkObj [("file", first.ctx.fileName), ("before", text), ("after", c),
+          ("keep", toJson (keep.map toString)), ("free", toJson (free.map toString)),
+          ("rounds", toJson (round + 1)), ("heartbeats", toJson base), ("after_heartbeats", toJson used)]).compress
+      return some (⟨start, stop⟩, c, round + 1)
   return none
 
 /-- The first-round request for commands `a` to `b`, if they are long enough to send. -/

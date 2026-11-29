@@ -109,10 +109,9 @@ private def isPropGoal (map : FileMap) (r : Run) : IO Bool := do
       isProp (← instantiateMVars decl.type)
   catch _ => return false
 
-/-- What a replay may cost, given what the steps it replaces cost: as much and 2% more. The pass
-    then checks the whole command, which must elaborate no more slowly than before
-    (`Combine.check`), so a slightly slower replay only spares a failing candidate. -/
-private def slack (base : Nat) : Nat := base + base / 50 + 1000
+/-- What a replay may cost, given what the steps it replaces cost (`Steps.tolerance`). The pass then
+    checks the whole command, which must elaborate no more slowly than before (`Combine.check`). -/
+private def slack (base : Nat) : IO Nat := return base + (← Steps.tolerance base)
 
 /-- Closers for the proofs in one info tree, each one step in place of several. A closer may cost no
     more than the steps it replaces (`slack`): automation that searches for what the steps spell out
@@ -188,7 +187,7 @@ def edits (input : String) (map : FileMap) (tree : InfoTree)
         let mut ok := true
         let mut cost := 0
         for (s, base) in sites.zip bases do
-          let budget := slack base
+          let budget ← slack base
           let some run ← Replay.run s.ci map s.mctx s.goal stx budget | ok := false; break
           unless run.goals.isEmpty do ok := false; break
           cost := cost + run.heartbeats
@@ -250,7 +249,7 @@ def unneededSteps (input : String) (map : FileMap) (tree : InfoTree)
       let candidate := build (kept.filter (· != i))
       let mut ok := true
       for (s, base) in sites.zip bases do
-        let some run ← Replay.run s.ci map s.mctx s.goal candidate (slack base) | ok := false; break
+        let some run ← Replay.run s.ci map s.mctx s.goal candidate (← slack base) | ok := false; break
         unless run.goals.isEmpty do ok := false; break
       if ok then
         kept := kept.filter (· != i)
@@ -392,14 +391,14 @@ def contractPairs (input : String) (map : FileMap) (tree : InfoTree)
           trace s!"    candidate {c.take 80}"
           if let some g := ga then
             if !prefixChanged then
-              let budget := slack (bases.foldl max 0)
+              let budget ← slack (bases.foldl max 0)
               match ← Replay.run g.ci map g.mctx g.goal (build (#[stx] ++ after)) budget with
               | some run => unless run.goals.isEmpty do works := false
               | none => works := false
           unless works do continue
           let mut cost := 0
           for (s, base) in sites.zip bases do
-            let budget := slack base
+            let budget ← slack base
             let some run ← Replay.run s.ci map s.mctx s.goal candidate budget | works := false; break
             unless run.goals.isEmpty do works := false; break
             cost := cost + run.heartbeats

@@ -961,7 +961,7 @@ private unsafe def answer (slot : Build.Slot) (w : Workspace) (m : Name) (req : 
   -- Tactic reports and their workers depend on the proposer and the rules and tables it reads.
   -- Use the same worker key for the report and its follow-up check.
   let pairs ← if !tactics && !checking then pure "" else do
-    let vars := ["LEANPERF_PAIR_MODEL", "LEANPERF_PAIR_NEXT", "LEANPERF_PAIR_DICT", "LEANPERF_PAIR_TABLE",
+    let vars := ["LEANPERF_TOLERANCE", "LEANPERF_PAIR_MODEL", "LEANPERF_PAIR_NEXT", "LEANPERF_PAIR_DICT", "LEANPERF_PAIR_TABLE",
       "LEANPERF_PAIR_URL", "LEANPERF_PAIR_DICT_N", "LEANPERF_PAIR_DICT_MIN"]
     let values : List (Option String) ← vars.mapM fun v => (IO.getEnv v : IO (Option String))
     let speed ← IO.getEnv "LEANPERF_SPEED_DICT"

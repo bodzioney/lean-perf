@@ -70,6 +70,13 @@ def removed (input : String) (cmd : Syntax) (pctx : Parser.ParserModuleContext) 
       | some n => (count kinds cmd : Int) - n
       | none => 0
 
+/-- What a rewrite may cost beyond the `base` raw heartbeats of what it replaces and still count as no
+    slower: 2%, and 10 heartbeats (`LEANPERF_TOLERANCE`, in raw heartbeats). No build is slower for
+    that, and a command of a few heartbeats varies that much with how the same proof is written.
+    Every check of speed uses this. -/
+def tolerance (base : Nat) : IO Nat := do
+  return base / 50 + ((← IO.getEnv "LEANPERF_TOLERANCE").bind String.toNat?).getD 10000
+
 /-- Heartbeats saved below this count as a tie: a few thousand allocations are no faster build. -/
 def heartbeatFloor : Int := 100000
 

@@ -780,18 +780,29 @@ def shorterBlocks : IO Unit := withFixture fun r => do
     "theorem fanned (a b : Nat) (h : a = b) : Both (a + 0 = b) (b = a + 0) := by\n" ++
     "  constructor\n  · rw [Nat.add_zero]\n    exact h\n  · rw [Nat.add_zero]\n    exact h.symm\n" ++
     commented ++ data ++ "theorem short : 1 = 1 := by rfl\n")
+  -- Strict about speed: these commands take a few heartbeats each.
   let o ← run #["--compress", "--rules", "shorterBlock", "--apply", path.toString] r
+    (env := #[("LEANPERF_PAIR_MODEL", some ""), ("LEANPERF_TOLERANCE", some "0")])
   ok o
   let t ← IO.FS.readFile path
   -- `omega` would be slower than the two `apply` steps of `tail`, which stay.
   for s in ["a + 0 = b := by omega\n", "0 + n = n := by simp\n",
       "refine ⟨hard, ?_⟩\n  apply Nat.le_trans h\n  apply Nat.le_succ\n",
-      "(b = a + 0) := by constructor <;> ",
+
       commented, data, "theorem short : 1 = 1 := by rfl\n"] do
     check (has t s) s!"missing {s.quote}\n{t}"
   -- `omega` is slower than `rw [key]` and `exact Nat.succ_ne_zero n` too.
   check (has t "  rw [key]\n  exact Nat.succ_ne_zero n\n") t
   ok (← sh "lake" #["env", "lean", path.toString] r)
+  -- A step whose goals its bullets close one each becomes `step <;> closer`: with the default
+  -- tolerance, since in a command this small the closer costs a heartbeat more.
+  let fan := r / "Fixture" / "Fanned.lean"
+  IO.FS.writeFile fan ("structure Both (p q : Prop) : Prop where\n  l : p\n  r : q\n" ++
+    "theorem fanned (a b : Nat) (h : a = b) : Both (a + 0 = b) (b = a + 0) := by\n" ++
+    "  constructor\n  · rw [Nat.add_zero]\n    exact h\n  · rw [Nat.add_zero]\n    exact h.symm\n")
+  ok (← run #["--compress", "--rules", "shorterBlock", "--apply", fan.toString] r)
+  check (has (← IO.FS.readFile fan) "(b = a + 0) := by constructor <;> ") (← IO.FS.readFile fan)
+  ok (← sh "lake" #["env", "lean", fan.toString] r)
 
 def shorterSimp : IO Unit := withFixture fun r => do
   let path := r / "Fixture" / "ShorterSimp.lean"
@@ -990,7 +1001,9 @@ def golfTacticPairs : IO Unit := withFixture fun r => do
     "theorem commented (a : Nat) : a + 0 = 0 + a := by\n" ++ commented ++
     "theorem sameLine (a : Nat) : a + 0 = 0 + a := by\n" ++ sameLine ++
     "theorem wide (a b : Nat) (h : a = b) : a + 0 = 0 + b := by\n" ++ wide)
+  -- Strict about speed: these commands take a few heartbeats each.
   let o ← run #["--compress", "--rules", "simpaUsing,rwaAt,mergeRw", "--apply", path.toString] r
+    (env := #[("LEANPERF_PAIR_MODEL", some ""), ("LEANPERF_TOLERANCE", some "0")])
   ok o; hasErr o "rwaAt:"; hasErr o "mergeRw:"
   let t ← IO.FS.readFile path
   -- `simpa using h` elaborates more slowly here than `simp at h` and `exact h`, so the two steps

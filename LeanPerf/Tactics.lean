@@ -279,7 +279,8 @@ private def shorterSimp? (map : FileMap) (s : Site) : IO (Option String) := do
   let accepts (text : String) : IO Bool := do
     let saved := size - text.utf8ByteSize
     if saved == 0 then return false
-    let budget := 2 * base + 5000 * saved
+    -- No slower than the arguments it drops, within 2%; the command is checked exactly later.
+    let budget := base + (← Steps.tolerance base)
     let some (cost, _, _) ← trySite map s text budget (some ref) | return false
     return cost ≤ budget
   let bare := withoutList plain
@@ -607,7 +608,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
             continue
         let some rg := Propose.span input records a' b | continue
         let some first' := records[a']? | continue
-        let budget := 2 * ((records.extract a' (b + 1)).foldl (· + ·.heartbeats) 0) + 2000000
+        let span := (records.extract a' (b + 1)).foldl (· + ·.heartbeats) 0
+        let budget := span + (← Steps.tolerance span)
         let _ := first
         match ← Propose.verify t first'.ctx first'.before last.after keep' (docs := true) (budget := some budget) with
         | none =>
@@ -629,7 +631,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           if debug then IO.eprintln s!"merge wrapper {t} {w}: {why}"
           continue
       let some rg := Propose.span input records t last | continue
-      let budget := 2 * ((records.extract t (last + 1)).foldl (· + ·.heartbeats) 0) + 2000000
+      let span := (records.extract t (last + 1)).foldl (· + ·.heartbeats) 0
+      let budget := span + (← Steps.tolerance span)
       match ← Propose.verify txt first.ctx first.before lastR.after keep (docs := true) (budget := some budget) with
       | none =>
         res := { res with edits := res.edits.push {
