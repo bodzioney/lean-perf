@@ -204,7 +204,8 @@ def rewrite? (input : String) (records : Array Record) (a b : Nat) (keep free : 
   let budget := base + (← Steps.tolerance base)
   let mut failures : Array Json := #[]
   for round in [:rounds] do
-    let req := request first.ctx.fileName text keep free context premises round failures
+    let req := (request first.ctx.fileName text keep free context premises round failures).setObjVal!
+      "heartbeats" (toJson (base / 1000))
     let answer ← match round, first? with
       | 0, some cs => pure cs
       | _, _ => ask proposer req
