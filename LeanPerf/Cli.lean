@@ -156,7 +156,7 @@ def unusedAnalyzer (root : FilePath) (paths : Array FilePath) (roots : Array Str
 /-- This executable under `lake env` in the target project, answering one JSON request per line. -/
 def elaboratedAnalyzer (root : FilePath) (paths : Array FilePath) (general := true)
     (jobs : Option Nat := none) (tacticSaving : Option Nat := none) (shorter compress layout := false)
-    (propose : Option String := none) (disabled : List String := []) : IO Analyzer := do
+    (propose : Option String := none) (disabled : List String := []) (only : Array String := #[]) : IO Analyzer := do
   if let some r ← toolchainMismatch root then
     throw <| IO.userError s!"cannot elaborate the project: {r}"
   let (h, listing) ← IO.FS.createTempFile
@@ -169,6 +169,7 @@ def elaboratedAnalyzer (root : FilePath) (paths : Array FilePath) (general := tr
     (if compress then #["--compress"] else #[]) ++
     (if layout then #["--layout"] else #[]) ++
     (propose.map (#["--propose=" ++ ·])).getD #[] ++
+    (if only.isEmpty then #[] else #["--only=" ++ ",".intercalate only.toList]) ++
     (jobs.map (#[s!"--jobs={·}"])).getD #[] ++ #[s!"--file-list={listing}"]
   let child ← IO.Process.spawn { cmd := (← IO.appPath).toString, args, cwd := root,
                                  stdin := .piped, stdout := .piped, stderr := .inherit }
@@ -462,6 +463,8 @@ structure Args where
   stages : List Lints.Stage := []
   /-- With `--root`, the theorems the project is for: `--unused` deletes every theorem they do not need. -/
   roots : Array String := #[]
+  /-- With `--only`, the declarations that the elaborated passes work on. -/
+  only : Array String := #[]
   unused := false
   layout := false
   propose : Option String := none
@@ -505,6 +508,8 @@ A Lean proof linter, batch rewriter and LSP server.
                    source text; run from the project root
   --root T,…       with --unused or --golf, the theorems the project is for: delete every theorem
                    they do not need, including the results of modules nothing imports
+  --only D,…       the elaborated passes and --propose work on these declarations only, such as
+                   the costliest ones that --count --top lists
   --layout         join lines that fit within 100 columns when the command parses the same
                    (with --rules stripComments,joinLines, also delete comments inside declarations)
   --propose CMD    send each theorem to the shell command CMD and keep the shortest rewrite it
@@ -540,6 +545,7 @@ def parseArgs (argv : List String) : Except String Args := do
     | "--count" => a := { a with count := true, tactics := true }
     | "--top" => let (v, r) ← take; rest := r; a := { a with top := v.toNat! }
     | "--root" => let (v, r) ← take; rest := r; a := { a with roots := a.roots ++ (v.splitOn ",").toArray }
+    | "--only" => let (v, r) ← take; rest := r; a := { a with only := a.only ++ (v.splitOn ",").toArray }
     | "--stage" =>
       let (v, r) ← take
       rest := r
@@ -1068,7 +1074,7 @@ unsafe def run (argv : List String) : IO UInt32 := do
       let an ← if args.tactics || args.layout || args.propose.isSome then
           elaboratedAnalyzer root paths (jobs := args.jobs)
             (tacticSaving := args.minSaving) (shorter := args.shorter) (compress := args.compress)
-            (layout := args.layout) (propose := args.propose)
+            (layout := args.layout) (propose := args.propose) (only := args.only)
             (disabled := (Lints.names "tactics" ++ Lints.names "compress" ++ Lints.names "layout" ++
               Lints.names "propose").filter
               (!args.rules.contains ·))

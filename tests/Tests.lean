@@ -1165,6 +1165,17 @@ def contractedTriples : IO Unit := withFixture fun r => do
   check (has t "a + 0 = b := by\n  omega\n") t
   ok (← sh "lake" #["env", "lean", path.toString] r)
 
+/-- `--only` limits the passes to the declarations it names; the others are only elaborated. -/
+def onlyNamed : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "Only.lean"
+  let body := " (p q : Prop) (hq : q) : p → p → q := by\n  intro x\n  intro y\n  exact hq\n"
+  IO.FS.writeFile path ("theorem chosen" ++ body ++ "theorem other" ++ body)
+  let o ← run #["--compress", "--rules", "contractPair", "--only", "chosen", "--apply", path.toString] r
+  ok o
+  let t ← IO.FS.readFile path
+  check (has t ("theorem other" ++ body) && !has t ("theorem chosen" ++ body)) t
+  ok (← sh "lake" #["env", "lean", path.toString] r)
+
 /-- A proposer is any command; Lean decides which of its rewrites to keep. The first round has only
     unsound or failing candidates, and the second, sent their errors, a correct one. -/
 def proposedRewrites : IO Unit := withFixture fun r => do
@@ -1455,7 +1466,7 @@ def tests : List (String × IO Unit) := [
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),
   ("no-op tactic steps", noOpSteps), ("duplicate local hypotheses", duplicateHaves),
-  ("redundant proof steps", redundantSteps), ("simp erasures", simpErasures), ("shorter blocks", shorterBlocks), ("shorter simp", shorterSimp), ("unneeded steps", unneededSteps), ("redundant ascriptions", redundantAscriptions), ("joined lines", joinedLines), ("stripped comments", strippedComments), ("golf rules", golfRules), ("golf obtain projection", golfObtainProjection), ("golf term compile", golfTermCompile), ("golf tactic pairs", golfTacticPairs), ("folded helpers", foldedHelpers), ("wrapped suggestions", wrappedSuggestions), ("contracted pairs", contractedPairs), ("contracted triples", contractedTriples),
+  ("redundant proof steps", redundantSteps), ("simp erasures", simpErasures), ("shorter blocks", shorterBlocks), ("shorter simp", shorterSimp), ("unneeded steps", unneededSteps), ("redundant ascriptions", redundantAscriptions), ("joined lines", joinedLines), ("stripped comments", strippedComments), ("golf rules", golfRules), ("golf obtain projection", golfObtainProjection), ("golf term compile", golfTermCompile), ("golf tactic pairs", golfTacticPairs), ("folded helpers", foldedHelpers), ("wrapped suggestions", wrappedSuggestions), ("contracted pairs", contractedPairs), ("contracted triples", contractedTriples), ("only named declarations", onlyNamed),
   ("dictionary equivalence", dictionaryEquivalence), ("shortened names", shortenedNames), ("proposed rewrites", proposedRewrites), ("proposed groups", proposedGroups), ("lemma declarations", lemmaDeclarations),
   ("unused theorems", unusedTheorems), ("unused theorems for a root", rootedTheorems), ("unused theorems by namespace", unusedNamespaces), ("unused instance arguments", unusedInstances),
   ("type matching with dependent and unused arguments", matchingTypes), ("select named lints", lintSelection),

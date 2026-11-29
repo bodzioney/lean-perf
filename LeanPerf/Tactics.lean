@@ -481,7 +481,8 @@ structure Result where
 def analyze (env : Environment) (main : Name) (fileName input : String) (opts : Options)
     (enabled : String → Bool) (minSaving : Nat := 1000) (shorter := false) (bytes := false)
     (compression : Option ProofCompression.Index := none) (instances : Option (Name → Bool) := none)
-    (proposer : Option String := none) (external : Array String := #[]) : IO Result := do
+    (proposer : Option String := none) (external : Array String := #[]) (only : Array String := #[]) :
+    IO Result := do
   let ictx := Parser.mkInputContext input fileName
   let (_, ps0, _) ← Parser.parseHeader ictx
   let mut s := Command.mkState (env.setMainModule main) {} opts
@@ -492,6 +493,13 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
   let repeated := enabled "repeatedGoal"
   let mut records : Array Propose.Record := #[]
   let lints := Lints.catalog.filter (enabled ·.name)
+  -- With `only`, the lints and proposers work on those declarations, named as written or by a
+  -- suffix; the other commands are elaborated as context.
+  let targeted (cmd : Syntax) : Bool := only.isEmpty || match cmd.find? (·.isOfKind ``Parser.Command.declId) with
+    | some d =>
+      let w := d[0].getId.toString
+      only.any fun o => w == o || w.endsWith ("." ++ o) || o.endsWith ("." ++ w)
+    | none => false
   let fold := enabled "foldHelper"
   let needInfo := compression.isSome || lints.any (·.info)
   -- Joining lines needs only the parser state, which declarations do not change.
@@ -554,7 +562,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
       else
         let el : Elaborated := { input, map := ictx.fileMap, fileName, cmd, pctx, ctx, before, after, spent
                                  trees := after.infoState.trees.toArray.map (Replay.withEnv before.env) }
-        let mut mine ← commandEdits enabled el minSaving bytes instances
+        let tgt := targeted cmd
+        let mut mine ← if tgt then commandEdits enabled el minSaving bytes instances else pure #[]
         if repeated then repeatedGoals ← RepeatedGoal.scan el repeatedGoals
         -- `reuseProof` also offers the theorems of the module proved so far.
         if let some imports := compression then
@@ -562,11 +571,11 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           for t in el.trees do
             let (edits, decls) ← ProofCompression.scan input ictx.fileMap t imports localProofs
             names := names.merge decls
-            mine := mine ++ edits.map fun x => ofLsp ictx.fileMap "reuseProof" s!"Reuse {x.newText}" x
+            if tgt then mine := mine ++ edits.map fun x => ofLsp ictx.fileMap "reuseProof" s!"Reuse {x.newText}" x
           localProofs := ProofCompression.addDecls localProofs after.env names
-        mine := mine ++ (← overrideEdits enabled el)
+        if tgt then mine := mine ++ (← overrideEdits enabled el)
         -- Renaming touches every use of a name, so it waits until nothing else changes the command.
-        if mine.isEmpty && enabled "shortNames" then
+        if tgt && mine.isEmpty && enabled "shortNames" then
           mine := mine ++ (← Golf.checkedNames input ictx.fileMap cmd pctx ctx before after after.infoState.trees.toArray)
         -- `--compress` takes steps out of proofs; a rewrite that may not, and does not, is left out.
         mine := mine.map fun e => { e with gain := (Steps.removed input cmd pctx e.range e.newText).toNat }
@@ -588,6 +597,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
     let debug ← debugging "fold"
     for (a, b, keep, free) in Fold.groups records (Std.HashSet.ofArray external) do
       if free.isEmpty then continue
+      unless (records.extract a (b + 1)).any (targeted ·.cmd) do continue
       let (some first, some last) := (records[a]?, records[b]?) | continue
       let size (n : Name) : Nat := (records.findSome? fun r =>
         match Signature.asTheorem? r.cmd with
@@ -643,7 +653,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         if debug then IO.eprintln s!"merge wrapper {t} {w} rejected: {errs.toList.take 2}"
   -- A proposer rewrites groups of commands, which it sees only once the module is elaborated.
   if let some p := proposer then
-    let groups := Propose.groups input records (Std.HashSet.ofArray external)
+    let groups := (Propose.groups input records (Std.HashSet.ofArray external)).filter fun (a, b, _, _) =>
+      (records.extract a (b + 1)).any (targeted ·.cmd)
     -- Proposers are slow and the groups independent: first rounds run a few at a time.
     let jobs := ((← IO.getEnv "LEANPERF_PROPOSE_JOBS").bind (·.toNat?)).getD 4
     let mut firsts : Array (Option (Array String)) := #[]

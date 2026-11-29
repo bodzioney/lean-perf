@@ -810,7 +810,8 @@ private def worker (context : IO.Ref (Option Context)) (dir : FilePath) (query :
       | some "propose" => proposer.isSome
       | _ => false
     let shorter := (req.getObjValAs? Bool "shorter").toOption.getD false
-    let r ← Tactics.analyze base job.mod job.source.toString input opts on minSaving (shorter := shorter)
+    let only := ((job.options.findSome? (·.dropPrefix? "--only=")).map fun v => (v.toString.splitOn ",").toArray).getD #[]
+    let r ← Tactics.analyze base job.mod job.source.toString input opts on minSaving (shorter := shorter) (only := only)
       (bytes := shorter && !compress)
       (compression := compression) (proposer := proposer)
       (external := (req.getObjValAs? (Array String) "external").toOption.getD #[])
@@ -1086,7 +1087,8 @@ Run from the target Lake project. Reports checked proof terms and their location
     if let some n := a.dropPrefix? "--min-saving=" then
       minSaving := (n.toString.toNat?.getD 1) * 1000
       continue
-    if a.startsWith "-D" || a == "--no-general" || a.startsWith "--skip-lint=" then options := options.push a
+    if a.startsWith "-D" || a == "--no-general" || a.startsWith "--skip-lint=" || a.startsWith "--only=" then
+      options := options.push a
     else if let some n := a.dropPrefix? "--jobs=" then workers := n.toString
     else if let some p := a.dropPrefix? "--file-list=" then
       let paths : Array System.FilePath ← Build.readJson p.toString
