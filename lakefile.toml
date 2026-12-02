@@ -17,3 +17,8 @@ globs = ["LeanPerf.+"]
 name = "tests"
 root = "Tests"
 srcDir = "tests"
+
+[[lean_exe]]
+name = "sharing"
+root = "Sharing"
+srcDir = "scripts/sharing"

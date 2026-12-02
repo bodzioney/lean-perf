@@ -1109,6 +1109,22 @@ def shortcutInstances : IO Unit := withFixture fun r => do
   check (has result "instance : Chain (Box (k := 5)) 1600 := inferInstance\n") result
   check (result.endsWith boxedUses) result
   ok (← sh "lake" #["env", "lean", path.toString] r)
+  -- One search, which fails through `Chain 4000` before it finds `cheapTarget`: a shortcut that
+  -- searches once saves nothing, and one that names the answer saves the search.
+  let detour := options ++
+    "class Chain (n : Nat) where\n  witness : True\n" ++
+    "instance {n : Nat} [Chain n] : Chain (Nat.succ n) := ⟨True.intro⟩\n" ++
+    "class Target where\n  witness : True\n" ++
+    "instance (priority := low) cheapTarget : Target := ⟨True.intro⟩\n" ++
+    "instance [Chain 4000] : Target := ⟨True.intro⟩\n\n"
+  let detourUse := "theorem use : True := (inferInstance : Target).witness\n"
+  IO.FS.writeFile path (detour ++ detourUse)
+  let o ← run flags r
+  ok o
+  hasErr o "`Target`, saving "
+  let result ← IO.FS.readFile path
+  check (result == detour ++ "instance : Target := cheapTarget\n\n" ++ detourUse) result
+  ok (← sh "lake" #["env", "lean", path.toString] r)
   let cheap := "theorem cheap : True := trivial\n"
   IO.FS.writeFile path cheap
   let o ← run flags r

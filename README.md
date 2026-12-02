@@ -212,6 +212,8 @@ A closer that searches is often slower than the steps it finds. It must take out
 
 `leanperf --compress --rules repeatedGoal FILE` reports outermost tactic blocks in the module that prove the same statement from the same kinds of hypotheses. It skips cheap steps such as `rfl` and replays the blocks and estimates how many heartbeats would be saved if only the cheapest one were proved. It makes no edits.
 
+`sharing` measures the same across a whole project, from its kernel terms and without elaborating anything. Every `have` of a proof survives in its term as a `let`, and each statement is closed over the hypotheses that it and its proof use, so that two `have`s that prove the same closed statement could share one proof. Build it with `lake build sharing` and run `lake env PATH/TO/lean-perf/.lake/build/bin/sharing Main Lib New` from the project's root. In the Riemann project, 806 of the 28,200 distinct statements of its 29,890 `have`s are proved more than once, 209 of them in several modules. Proving each once would save 211,000 of the 17.5 million nodes of their proofs, 1.2%. The largest repeats are within one declaration, in more copies than its source has `have`s, so in terms that tactics build. Those in several modules are cheap facts, such as `0 < (p : ℝ)` for a prime `p`.
+
 ### Rewrites that Claude makes most often
 
 Of the 295 rewrites of Riemann modules that Claude proposed and Lean accepted, which save 34% of their bytes, 47% of the savings are comments and 13% whitespace. In the code, nearly half of the `have`s go, `by` falls by a fifth, and `.mp` and `.mpr` become `.1` and `.2`. `inlineHave` puts the proof of `have h : T := e` where the rest of its block names `h` once: `e` in place of `h` when that elaborates, else `(e : T)`. It leaves a `have` with binders or one whose value is a tactic block or spans lines with layout. `termExact` writes `e` for `by exact e` and `fun x y ↦ e` for `by intro x y` followed by `exact e`. `termCompile` turns structural tactic blocks into terms, including lambdas for `intro`, anonymous constructors for `constructor` with bullets, and filled-in terms for `refine`. It keeps short tactic proofs such as `by simp` for subgoals and proposes the result when it saves at least eight bytes. `shortProjection` writes `.1` and `.2` for `.mp` and `.mpr`. `obtainProjection` replaces a flat `obtain` or `rcases` destructuring of a local with projections at its uses. For example, after `obtain ⟨a, b, c⟩ := h`, it writes `h.1`, `h.2.1` and `h.2.2` for the three parts. `simpaUsing` replaces `simp at h` and a final `exact h` with `simpa using h`, keeping any simp arguments. `rwaAt` replaces `rw [L] at h` and a final `exact h` with `rwa [L] at h`. `mergeRw` combines consecutive `rw` steps on their own lines at the same location when the merged line fits in 100 columns. `sharedHaveBinders` drops the explicit binders of a `have` that the theorem binds with the same name and type, together with the arguments its uses pass for them. `haveToRefine` turns `have h : T := by tacs` used only in a final `exact e` into `refine e` with `?_` in place of `h`, or `(?_ : T)` when the hole needs its type, followed by `tacs`. These rewrites are checked by elaborating the theorem with each edit, with the `shortProjection` edits of a theorem checked together. None of them deletes a comment.
@@ -228,11 +230,14 @@ Most of what separates the readable and compact editions of the Riemann developm
 
 ### Shortcut instances
 
-`shortcutInstance` profiles successful typeclass searches of at least 20 ms. It tries an
-`instance ... := inferInstance` for problems totaling at least 100 ms across multiple commands
-or taking at least 200 ms in one search. LeanPerf checks that the printed instance type round-trips
-and that the suffix from the insertion to the end of the module keeps its theorem statements and
-saves more elaboration heartbeats than the usual tolerance. A type is printed as Lean usually
+`shortcutInstance` profiles successful typeclass searches of at least 5 ms, and tries a shortcut
+instance for each problem whose searches total at least 50 ms. The shortcut spells out the answer
+that the search found, with every argument, so that a build does not search even once: a search
+that fails through other instances before it succeeds can take far longer than its answer. An answer
+longer than 2,000 characters, or one that does not elaborate to the same term, gives way to
+`instance ... := inferInstance`, which searches once for the whole module. LeanPerf checks that the
+printed instance type round-trips and that the suffix from the insertion to the end of the module
+keeps its theorem statements and saves more elaboration heartbeats than the usual tolerance. A type is printed as Lean usually
 prints it, then with binder types and coercions, then with the annotations that Lean's analysis
 adds (`Box (k := 5)`), and last with every argument, until one elaborates to the type of the
 problem or one definitionally equal to it. An argument that the statement does not determine, such
