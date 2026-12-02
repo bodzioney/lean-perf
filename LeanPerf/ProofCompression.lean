@@ -71,6 +71,26 @@ private def applyTheorem (p : Expr) (n : Name) : MetaM (Option Expr) := observin
   guard (!proof.hasMVar && !proof.hasSorry)
   return proof
 
+/-- Recover the witness function and its proof from an existential case split that
+    immediately constructs another existential. The witness function must be independent
+    of the proof carried by the first existential. -/
+private def witnessMap? (proof : Expr) : MetaM (Option Expr) := do
+  let proof := proof.consumeMData
+  unless proof.isAppOfArity ``Exists.casesOn 5 do return none
+  let args := proof.getAppArgs
+  let branch := args[4]!.consumeMData
+  lambdaBoundedTelescope branch 2 fun xs body => do
+    let body := body.consumeMData
+    unless xs.size == 2 && body.isAppOfArity ``Exists.intro 4 do return none
+    let fields := body.getAppArgs
+    let witness := fields[2]!
+    if witness.containsFVar xs[1]!.fvarId! then return none
+    let g := (← mkLambdaFVars xs fields[3]!).eta
+    if witness == xs[0]! then
+      return ← observing? (mkAppOptM ``Exists.imp #[none, none, some fields[1]!, some g, some args[3]!])
+    let f := (← mkLambdaFVars #[xs[0]!] witness).eta
+    observing? <| mkAppOptM ``Exists.imp' #[none, none, none, some fields[1]!, some f, some g, some args[3]!]
+
 private def suggestion (goal : Expr) (originalProof : Option Expr) (original : String) (imports locals : Index) (atomic : Bool)
     (site : Syntax.Range) : MetaM (Option String) := do
   let mut best := none
@@ -86,6 +106,9 @@ private def suggestion (goal : Expr) (originalProof : Option Expr) (original : S
   for (p, symm) in orientations do
     let key := fingerprint 8 p
     let mut proofs := if symm.isNone then originalProof.toArray else #[]
+    if symm.isNone then
+      if let some term := originalProof then
+        if let some mapped ← witnessMap? term then proofs := proofs.push mapped
     for d in ctx do
       unless !d.isImplementationDetail && fingerprint 8 d.type == key do continue
       if (← withReducible (isDefEqGuarded d.type p)) then proofs := proofs.push d.toExpr

@@ -354,7 +354,7 @@ where
 
 private def treeEntry (project : Option (Std.HashMap Name (Name × Nat))) (name : Name)
     (c : AsyncConstantInfo) : MetaM (Array (LazyDiscrTree.InitEntry Name)) := do
-  unless c.kind == .thm do return #[]
+  -- Both callers supply theorem-only indexes (local declarations or imported patterns).
   match project with
   | some decls => unless decls.contains name do return #[]
   | none => unless ← citable (← getEnv) name do return #[]
@@ -362,6 +362,20 @@ private def treeEntry (project : Option (Std.HashMap Name (Name × Nat))) (name 
 
 private def droppedKeys : List (List LazyDiscrTree.Key) :=
   [[.star], [.const ``Eq 3, .star, .star, .star]]
+
+/-- Index a variable predicate by the operation in its final argument. A conclusion such as
+    `p (sum s f)` would otherwise be discarded along with completely unconstrained goals. -/
+private def predicateOp? (body : Expr) : Option Name := do
+  let .app p arg := body.consumeMData | none
+  guard p.getAppFn.isBVar
+  arg.consumeMData.getAppFn.constName?
+
+private abbrev NamesByHead := Std.HashMap Name (Array Name)
+
+private def recordName (index : NamesByHead) (key : Option Name) (n : Name) : NamesByHead :=
+  match key with
+  | some key => index.alter key fun names => some ((names.getD #[]).push n)
+  | none => index
 
 private structure ImportedTheorem where
   order : Nat
@@ -373,21 +387,31 @@ private structure ImportedIndex where
   duplicates : Std.HashMap UInt64 (Array Name)
   exact : IO.Ref (Std.HashMap UInt64 (Std.HashMap Expr (Array Name)))
   patterns : Std.HashMap ConclusionShape (Array ImportedTheorem)
+  predicates : NamesByHead
   trees : IO.Ref (Std.HashMap ConclusionShape (LazyDiscrTree.ModuleDiscrTreeRef Name))
 
-private def importedIndex (base : Environment) (general : Bool) : IO ImportedIndex := do
+private def importedIndex (base : Environment) (general exactDuplicates : Bool) : IO ImportedIndex := do
   let mut duplicates := {}
   let mut patterns := {}
+  let mut predicates := {}
   let mut order := 0
   for mod in base.header.moduleNames, data in base.header.moduleData do
     for c in data.constants do
-      let .thmInfo thm := c | continue
-      duplicates := duplicates.alter (duplicateKey thm.type) fun a => some ((a.getD #[]).push thm.name)
+      if c.name.isInternalDetail || isPrivateName c.name then continue
+      -- Public module artifacts may export a theorem as an axiom with its proof erased.
+      match c with
+      | .thmInfo .. => pure ()
+      | .axiomInfo .. => unless wasOriginallyTheorem base c.name do continue
+      | _ => continue
+      if exactDuplicates then
+        duplicates := duplicates.alter (duplicateKey c.type) fun a => some ((a.getD #[]).push c.name)
       if general then
-        let shape := conclusionShape thm.type.getForallBody
+        let body := c.type.getForallBody
+        let shape := conclusionShape body
+        predicates := recordName predicates (predicateOp? body) c.name
         patterns := patterns.alter shape fun a => some ((a.getD #[]).push ⟨order, mod, c⟩)
         order := order + 1
-  return { duplicates, patterns, exact := ← IO.mkRef {}, trees := ← IO.mkRef {} }
+  return { duplicates, patterns, predicates, exact := ← IO.mkRef {}, trees := ← IO.mkRef {} }
 
 private def importDuplicates (idx : ImportedIndex) (bucket : UInt64) (key : Expr) : MetaM (Array Name) := do
   let some names := idx.duplicates[bucket]? | return #[]
@@ -440,20 +464,29 @@ private structure Index where
   localDups : Std.HashMap Expr (Array Name)
   imports : ImportedIndex
   project : Option (LazyDiscrTree.ModuleDiscrTreeRef Name)
+  predicates : NamesByHead
+  helpers : NamesByHead
 
 private def buildIndex (env : Environment) (decls : Std.HashMap Name (Name × Nat)) (opts : Options)
     (imports : ImportedIndex) (general : Bool) : IO Index := do
-  let localDups ← runMeta env opts do
+  let (localDups, predicates, helpers) ← runMeta env opts do
     let mut dups : Std.HashMap Expr (Array Name) := {}
+    let mut predicates := {}
+    let mut helpers := {}
     for (n, _) in decls do
-      let k ← canonical (← getConstInfo n).type
+      let type := (← getConstInfo n).type
+      let k ← canonical type
       dups := dups.alter k fun a => some ((a.getD #[]).push n)
-    return dups
+      if general then
+        let body := type.getForallBody.consumeMData
+        predicates := recordName predicates (predicateOp? body) n
+        helpers := recordName helpers body.getAppFn.constName? n
+    return (dups, predicates, helpers)
   let project ← if general then runMeta env opts do
     let t ← LazyDiscrTree.createModuleDiscrTree (treeEntry (some decls))
     return some { ref := ← IO.mkRef (← LazyDiscrTree.dropKeys t droppedKeys) }
   else pure none
-  return { localDups, imports, project }
+  return { localDups, imports, project, predicates, helpers }
 
 /-! ## Queries -/
 
@@ -572,6 +605,53 @@ def instantiate (x : Name) (pre post : Array Expr) (concl : Expr) : MetaM (Optio
 
 abbrev confirm := ProofCompression.confirm
 
+/-- Bounded backward chaining for an inferred premise. Each earlier theorem contributes
+    an AND branch (all of its subgoals). A failed branch rolls back its unification state. -/
+private def closePremise (m : MVarId) (helpers : NamesByHead) (visible : Name → Bool)
+    (fuel : IO.Ref Nat) (depth : Nat) : MetaM Bool := do
+  if ← m.assumptionCore then return true
+  let (_, g) ← m.intros
+  g.withContext do
+    if ← g.assumptionCore then return true
+    let depth + 1 := depth | return false
+    let some head := (← instantiateMVars (← g.getType)).consumeMData.getAppFn.constName? | return false
+    let names := (helpers[head]?.getD #[]).filter visible
+    if names.size > 24 then return false
+    for n in names.qsort Name.quickLt do
+      let remaining ← fuel.get
+      if remaining == 0 then return false
+      fuel.set (remaining - 1)
+      if (← observing? do
+        for sub in ← g.apply (← mkConstWithFreshMVarLevels n) do
+          unless ← sub.isAssigned do
+            unless ← closePremise sub helpers visible fuel depth do failure).isSome then
+        return true
+    return false
+
+private def predicateProof (x : Name) (pre post : Array Expr) (concl : Expr)
+    (helpers : NamesByHead) (visible : Name → Bool) : MetaM (Option String) := withNewMCtxDepth do
+  let lemma ← mkConstWithFreshMVarLevels x
+  let (args, _, body) ← forallMetaTelescope (← inferType lemma)
+  let .app p arg := body.consumeMData | return none
+  let .app q value := concl.consumeMData | return none
+  -- Match the operand first, then the predicate. This excludes solutions where a constant
+  -- predicate ignores the operation entirely.
+  unless ← withReducible (isDefEq arg value <&&> isDefEq p q) do return none
+  let fuel ← IO.mkRef 48
+  for a in args do
+    let m := a.mvarId!
+    if ← m.isAssigned then continue
+    let ty ← instantiateMVars (← m.getType)
+    if ← isProp ty then
+      unless ← closePremise m helpers visible fuel 2 do return none
+    else if (← isClass? ty).isSome then
+      let some inst ← synthInstance? ty | return none
+      unless ← isDefEq a inst do return none
+  let proof ← instantiateMVars (mkAppN lemma args)
+  if proof.hasMVar || proof.hasSorry then return none
+  let term := (← withOptions (·.setBool `pp.proofs true) (ppExpr proof)).pretty 200
+  return some (← withIntros term (pre ++ post) pre.size)
+
 /--
 Run `x` with a fresh heartbeat budget, treating exhaustion as failure. Heartbeat exhaustion is a
 runtime exception, which `try … catch` does not catch.
@@ -590,12 +670,19 @@ private def search (idx : Index) (decl : Name) (inScope : Nat)
   let env ← getEnv
   let mut dups := #[]
   let bucket := duplicateKey ty
-  let found := idx.localDups[key]?.getD #[] ++ (← importDuplicates idx.imports bucket key)
+  let found ← if duplicates then
+    pure (idx.localDups[key]?.getD #[] ++ (← importDuplicates idx.imports bucket key))
+  else pure #[]
   for x in found do
     if x == decl || !env.contains x then continue
     if (env.getModuleIdxFor? x).isSome && !(← citable env x) then continue
     dups := dups.push x
-  dups := dups.qsort (·.toString < ·.toString)
+  -- In specialization-only mode, check exact equality just for the shortlisted candidates.
+  let isDuplicate (x : Name) : MetaM Bool := do
+    if duplicates then return dups.contains x
+    let type := (← getConstInfo x).type
+    unless duplicateKey type == bucket do return false
+    return (← canonical type) == key
   let plain (n : Name) : MetaM Expr := return normLevels (nameless (← getConstInfo n).type)
   -- `pre` are in scope in the proof; the proof's own type `rest` binds the others.
   forallBoundedTelescope ty inScope fun pre rest => do
@@ -627,9 +714,21 @@ private def search (idx : Index) (decl : Name) (inScope : Nat)
         return local_.appendResults (imported.appendResults #[])
       -- Most specific patterns (highest match scores) come last.
       for x in cands.reverse do
-        if x == decl || !visible x || !env.contains x || dups.contains x then continue
+        if x == decl || !visible x || !env.contains x || (← isDuplicate x) then continue
         if let some m ← attempt x false then
           if m.term.isSome then return some m
+      let hit ← forallTelescope rest fun post concl => do
+        let some op := concl.getAppArgs.back?.bind (·.consumeMData.getAppFn.constName?) | return none
+        let names := idx.predicates[op]?.getD #[] ++ idx.imports.predicates[op]?.getD #[]
+        if names.size > 24 then return none
+        for x in names.qsort Name.quickLt do
+          if x == decl || !visible x || !env.contains x || (← isDuplicate x) then continue
+          if (env.getModuleIdxFor? x).isSome && !(← citable env x) then continue
+          if let some term ← budget (predicateProof x pre post concl idx.helpers visible) 3000 then
+            if (← budget do return some (← withEnv checkEnv (confirm rest term))).getD false then
+              return some { lemma := x, duplicate := false, reordered := false, term := some term : Match }
+        return none
+      if hit.isSome then return hit
     return fallback
 
 /-! ## Reports -/
@@ -862,7 +961,7 @@ private def worker (context : IO.Ref (Option Context)) (dir : FilePath) (query :
     let mut r : Report := { skippedCommands := res.parseErrors, elabErrors := res.elabErrors }
     unless res.decls.isEmpty do
       let imports ← (← ctx.index.get).getDM do
-        let idx ← importedIndex base (!job.options.contains "--no-general")
+        let idx ← importedIndex base (!job.options.contains "--no-general") (enabled "duplicate")
         ctx.index.set (some idx)
         return idx
       r ← report opts job.mod env res (!job.options.contains "--no-general") (enabled "duplicate") imports

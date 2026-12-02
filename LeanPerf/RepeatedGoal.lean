@@ -98,13 +98,27 @@ def scan (e : Elaborated) (groups : Groups) : IO Groups := do
     a.range.start < b.range.start || (a.range.start == b.range.start && b.range.stop < a.range.stop)
   let mut groups := groups
   let mut outer : Option Syntax.Range := none
+  -- With `LEANPERF_GOALS_LOG`, every qualifying block is written down, nested ones too: joined across
+  -- modules, the log shows what the project proves more than once.
+  let log ← IO.getEnv "LEANPERF_GOALS_LOG"
   for (site, ti) in runs do
-    if outer.any (fun r => r.start ≤ site.range.start && site.range.stop ≤ r.stop) then continue
+    let nested := outer.any (fun r => r.start ≤ site.range.start && site.range.stop ≤ r.stop)
+    if nested && log.isNone then continue
     let some decl := site.mctx.findDecl? site.goal | continue
     if cheap site.seq decl.lctx then continue
     let some (stmt, k) ← Replay.inFile e.map site.ci decl.lctx do
       tryCatchRuntimeEx (statement site.goal ti decl) (fun _ => pure none)
       | continue
+    if let some path := log then
+      let pp ← Replay.inFile e.map site.ci {} do
+        tryCatchRuntimeEx (do return (← ppExpr stmt).pretty 200) (fun _ => pure (toString stmt))
+      let pp := " ".intercalate ((pp.splitOn "\n").map (·.trimAscii.toString))
+      let h ← IO.FS.Handle.mk path .append
+      h.putStrLn (Json.mkObj [("key", toString (hash k)), ("statement", (pp.take 300).toString),
+        ("file", e.fileName), ("line", (e.map.toPosition site.range.start).line),
+        ("bytes", site.range.stop.byteIdx - site.range.start.byteIdx), ("nested", nested),
+        ("spent", e.spent)]).compress
+    if nested then continue
     outer := some site.range
     groups := groups.alter k fun
       | some group => some { group with sites := group.sites.push site }
