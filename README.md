@@ -245,7 +245,13 @@ adds (`Box (k := 5)`), and last with every argument, until one elaborates to the
 problem or one definitionally equal to it. An argument that the statement does not determine, such
 as the shape in a Riemann `SFinite (Measure.pi fun x ↦ Shape.besselHaar)`, needs the later ones.
 Each printing may take at most twice the heartbeats of the searches it replaces: one that costs
-more saves nothing. Without that bound, a
+more saves nothing. Besides all of them at once, LeanPerf builds up a group per scope, in order of
+the searches' cost: a candidate joins when it saves more than a tie where it searched, measured by
+elaborating just those commands, from the state before each, with the group so far and with and
+without it. Shortcuts for problems that one command solves together often make each other moot.
+Each group is then checked against the whole suffix, as above; a group that fails is built up again
+one checked addition at a time. On `AmplitudeSums` this takes 276 s instead of 435 s and saves
+82,000 heartbeats instead of 66,000. Without that bound, a
 printing that does not elaborate ran to the module's own limit, and the pass took 10 minutes on the
 Riemann module `FilteredLimits`, for searches of under 100 ms; it now takes 30 seconds.
 

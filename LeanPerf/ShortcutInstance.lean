@@ -388,9 +388,61 @@ private def attempt (input : String) (records : Array Propose.Record) (groups : 
     return some { rule := "shortcutInstance", range := ⟨pos, pos⟩, newText := insertion, saved
                   message := s!"Add shortcut instances for {names}, saving {saved / 1000} heartbeats" }
 
-/-- Try the qualifying shortcuts together, and also accumulate individually profitable shortcuts in
-    order of their searches' time, each addition improving on the previous verified span. Keep
-    whichever saves more. -/
+/-- The raw heartbeats of elaborating command `r` from state `s`, unless it fails or declares a
+    theorem whose statement differs from the original's. -/
+private def elabCost (r : Propose.Record) (s : Command.State) : IO (Option Nat) := do
+  let h0 ← IO.getNumHeartbeats
+  match ← ((Command.elabCommandTopLevel r.cmd).run r.ctx |>.run s).toIO' with
+  | .ok ((), s') =>
+    let used := (← IO.getNumHeartbeats) - h0
+    if s'.messages.hasErrors then return none
+    for (n, info) in s'.env.constants.map₂.toList do
+      if s.env.contains n || !(info matches .thmInfo _) then continue
+      let some old := r.after.env.find? n | continue
+      unless (Propose.withoutMetadata old.type).equal (Propose.withoutMetadata info.type) do return none
+    return some used
+  | .error _ => return none
+
+/-- What a shortcut for `g` saves beside the shortcuts `accepted` of its scope: each command where
+    its searches ran, elaborated from the state before it with `accepted`, with and without the new
+    one, less what the new one costs to elaborate. A first estimate, which spares a whole-suffix check
+    for each candidate; `sites` keeps each command's state with `accepted` and its cost there. The
+    shortcut is named `leanperfShortcutProbe{probe}`, apart from the others. -/
+private def marginal (records : Array Propose.Record) (g : Group) (accepted : Array Shortcut) (probe : Nat)
+    (sites : IO.Ref (Std.HashMap Nat (Command.State × Nat))) (debug : Bool) : IO (Option (Shortcut × Int)) := do
+  let some first := records[g.first]? | return none
+  let plain (s : Command.State) := { s with messages := {}, infoState := { enabled := false } }
+  -- The state before a command with the accepted shortcuts, and the command's cost there.
+  let withAccepted (k : Nat) (r : Propose.Record) : IO (Option (Command.State × Nat)) := do
+    if let some x := (← sites.get)[k]? then return some x
+    let mut st := plain r.before
+    for a in accepted do
+      let .ok st' ← Propose.elabAll a.text r.ctx st | return none
+      st := plain st'
+    let some c ← elabCost r st | return none
+    sites.modify (·.insert k (st, c))
+    return some (st, c)
+  let some (base0, _) ← withAccepted g.first first | return none
+  let some (shortcut, _) ← prepare g first base0 debug s!" leanperfShortcutProbe{probe}" | return none
+  let h0 ← IO.getNumHeartbeats
+  let .ok _ ← Propose.elabAll shortcut.text first.ctx base0 | return none
+  let mut saved : Int := -(((← IO.getNumHeartbeats) - h0 : Nat) : Int)
+  for (k, _) in g.sites do
+    let some r := records[k]? | return none
+    let some (st, base) ← withAccepted k r | return none
+    let .ok with_ ← Propose.elabAll shortcut.text r.ctx st
+      | if debug then IO.eprintln s!"shortcut at command {g.first}: does not elaborate at command {k}"
+        return none
+    let some c ← elabCost r (plain with_)
+      | if debug then IO.eprintln s!"shortcut at command {g.first}: command {k} fails or changes a statement with it"
+        return none
+    saved := saved + base - c
+  return some (shortcut, saved)
+
+/-- Try the qualifying shortcuts together. Also estimate each alone where its searches ran, and
+    check those that save more than a tie together, one group per scope; if one of those groups
+    fails, accumulate individually profitable shortcuts in order of their searches' cost instead,
+    each addition improving on the previous verified suffix. Keep whichever saves most. -/
 def edit (input : String) (records : Array Propose.Record) (groups : Groups) (minSaving : Nat)
     (targeted : Syntax → Bool) : IO (Option Edit) := do
   let debug ← debugging "shortcut"
@@ -407,7 +459,32 @@ def edit (input : String) (records : Array Propose.Record) (groups : Groups) (mi
   let baselines ← IO.mkRef {}
   let together ← attempt input records candidates baselines minSaving debug
   if candidates.size == 1 then return together
-  -- All of them together can carry shortcuts that cost more than they save, so build up groups too.
+  -- All of them together can carry shortcuts that cost more than they save, or that make one
+  -- another's searches moot, so build up groups too: in order of their searches' cost, each
+  -- candidate joins its scope's group when it saves more than a tie where it searched, beside
+  -- those already in. Each group is then checked as a whole.
+  let mut scopes : Array (Array Group × Array Shortcut × IO.Ref (Std.HashMap Nat (Command.State × Nat))) := #[]
+  for g in candidates, probe in [:candidates.size] do
+    let i ← match scopes.findIdx? fun (gs, _, _) => gs[0]?.any (sameScope records g.first ·.first) with
+      | some i => pure i
+      | none => do scopes := scopes.push (#[], #[], ← IO.mkRef {}); pure (scopes.size - 1)
+    let some (gs, shortcuts, sites) := scopes[i]? | continue
+    let some (shortcut, m) ← marginal records g shortcuts probe sites debug | continue
+    if debug then IO.eprintln s!"shortcut at command {g.first}: saves {m / 1000} heartbeats where it searched"
+    if m < Steps.heartbeatFloor then continue
+    -- The sites' states now hold one more shortcut.
+    sites.set {}
+    scopes := scopes.set! i (gs.push g, shortcuts.push shortcut, sites)
+  let mut picked : Array Edit := together.toArray
+  let mut failed : Array Group := #[]
+  for (gs, _, _) in scopes do
+    if gs.isEmpty then continue
+    match ← attempt input records gs baselines minSaving debug with
+    | some r => picked := picked.push r
+    | none => failed := failed ++ gs
+  if failed.isEmpty then return (picked.qsort (·.saved > ·.saved))[0]?
+  -- A shortcut can change a statement where it did not search: verify one addition at a time.
+  let candidates := failed
   let mut accepted : Array (Array Group × Edit) := #[]
   for candidate in candidates do
     if let some i := accepted.findIdx? fun (gs, _) => gs[0]?.any (sameScope records candidate.first ·.first) then
@@ -417,6 +494,6 @@ def edit (input : String) (records : Array Propose.Record) (groups : Groups) (mi
         if best.saved < result.saved then accepted := accepted.set! i (group, result)
     else if let some result ← attempt input records #[candidate] baselines minSaving debug then
       accepted := accepted.push (#[candidate], result)
-  return (accepted.map (·.2) ++ together.toArray |>.qsort (·.saved > ·.saved))[0]?
+  return (accepted.map (·.2) ++ picked |>.qsort (·.saved > ·.saved))[0]?
 
 end LeanPerf.ShortcutInstance
