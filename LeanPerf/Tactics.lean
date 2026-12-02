@@ -524,6 +524,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
   -- constants, it is what a later command's lints can see of them.
   let mut ordered : UInt64 := 7
   let mut skipped := 0
+  let started ← IO.monoMsNow
   let debugTimeline ← debugging "timeline"
   let lints := Lints.catalog.filter (enabled ·.name)
   -- With `only`, the lints and proposers work on those declarations, named as written or by a
@@ -611,36 +612,40 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         let key := cleanKey input cmd before ordered
         if targeted cmd && clean.contains key then skipped := skipped + 1
         let tgt := targeted cmd && !clean.contains key
-        let mut mine ← if tgt then commandEdits enabled el minSaving bytes instances else pure #[]
         if repeated then repeatedGoals ← RepeatedGoal.scan el repeatedGoals
         -- `reuseProof` also offers the theorems of the module proved so far.
+        let mut reused : Array Edit := #[]
         if let some imports := compression then
           let mut names : NameSet := {}
           for t in el.trees do
             let (edits, decls) ← timed "reuseProof" (ProofCompression.scan input ictx.fileMap t imports localProofs)
             names := names.merge decls
-            if tgt then mine := mine ++ edits.map fun x => ofLsp ictx.fileMap "reuseProof" s!"Reuse {x.newText}" x
+            if tgt then reused := reused ++ edits.map fun x => ofLsp ictx.fileMap "reuseProof" s!"Reuse {x.newText}" x
           localProofs := ProofCompression.addDecls localProofs after.env names
-        if tgt then mine := mine ++ (← timed "unneededOption/Seal" (overrideEdits enabled el))
-        -- Renaming touches every use of a name, so it waits until nothing else changes the command.
-        if tgt && mine.isEmpty && enabled "shortNames" then
-          mine := mine ++ (← timed "shortNames" (Golf.checkedNames input ictx.fileMap cmd pctx ctx before after after.infoState.trees.toArray))
-        -- `--compress` takes steps out of proofs; a rewrite that may not, and does not, is left out.
-        mine := mine.map fun e => { e with gain := (Steps.removed input cmd pctx e.range e.newText).toNat }
-        mine := mine.filter fun e => !Lints.mustRemoveSteps.contains e.rule || fewerSteps input cmd pctx fileName e
-        -- Edits that were each checked alone must also work together. An edit checked only by
-        -- replaying its step is also checked in the command: the info tree can record a nested
-        -- `by` block in a state the elaborator does not reach, as in a `calc` step.
-        -- Every edit set is also checked for speed: the command must not elaborate more slowly.
-        unless mine.isEmpty do
-          let kept ← timed "combined check" (Combine.check input ictx.fileMap cmd pctx ctx before after (shorter := shorter) (trials := 15) mine)
-          mine := kept.map (mine[·]!)
-        res := { res with edits := res.edits ++ mine }
-        if tgt && mine.isEmpty then res := { res with clean := res.clean.push key }
+        if tgt then
+          let mut mine ← commandEdits enabled el minSaving bytes instances
+          mine := mine ++ reused
+          mine := mine ++ (← timed "unneededOption/Seal" (overrideEdits enabled el))
+          -- Renaming touches every use of a name, so it waits until nothing else changes the command.
+          if mine.isEmpty && enabled "shortNames" then
+            mine := mine ++ (← timed "shortNames" (Golf.checkedNames input ictx.fileMap cmd pctx ctx before after after.infoState.trees.toArray))
+          -- `--compress` takes steps out of proofs; a rewrite that may not, and does not, is left out.
+          mine := mine.map fun e => { e with gain := (Steps.removed input cmd pctx e.range e.newText).toNat }
+          mine := mine.filter fun e => !Lints.mustRemoveSteps.contains e.rule || fewerSteps input cmd pctx fileName e
+          -- Edits that were each checked alone must also work together. An edit checked only by
+          -- replaying its step is also checked in the command: the info tree can record a nested
+          -- `by` block in a state the elaborator does not reach, as in a `calc` step.
+          -- Every edit set is also checked for speed: the command must not elaborate more slowly.
+          unless mine.isEmpty do
+            let kept ← timed "combined check" (Combine.check input ictx.fileMap cmd pctx ctx before after (shorter := shorter) (trials := 15) mine)
+            mine := kept.map (mine[·]!)
+          res := { res with edits := res.edits ++ mine }
+          if mine.isEmpty then res := { res with clean := res.clean.push key }
       unless provedAsync cmd do
         if let some r := cmd.getRange? (canonicalOnly := true) then
           ordered := mixHash ordered (hash (String.Pos.Raw.extract input r.start r.stop))
       s := { asBuilt cmd before after with infoState := { enabled := needInfo } }
+  let linted ← IO.monoMsNow
   let (span, mainThread, last) := buildProfile timeline
   res := { res with span, mainThread, bound := last.bind (timelineLabels[·]?) }
   if repeated then
@@ -752,6 +757,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           message := s!"Lean accepts the proposer's rewrite after {n} round{if n == 1 then "" else "s"}{dropped}" } }
   if ← debugging "time" then
     IO.eprintln s!"time {fileName}: {skipped} commands whose lints proposed nothing before"
+    IO.eprintln s!"time {fileName}: commands linted after {linted - started} ms, module lints done after {(← IO.monoMsNow) - started} ms"
     for (name, ms) in (← lintTimes.get).toArray.qsort (·.2 > ·.2) do
       IO.eprintln s!"time {fileName}: {name} {ms} ms"
   return res

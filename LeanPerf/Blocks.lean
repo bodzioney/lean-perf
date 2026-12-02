@@ -162,7 +162,7 @@ def edits (input : String) (map : FileMap) (tree : InfoTree)
       if had < 2 then continue
       let mut bases := #[]
       for s in sites do
-        let some b ← Replay.run s.ci map s.mctx s.goal suffix (Replay.capFor s.ci spent) | break
+        let some b ← timed "shorterBlock steps" (Replay.run s.ci map s.mctx s.goal suffix (Replay.capFor s.ci spent)) | break
         unless b.goals.isEmpty do break
         bases := bases.push b.heartbeats
       if bases.size < sites.size then continue
@@ -177,24 +177,31 @@ def edits (input : String) (map : FileMap) (tree : InfoTree)
         let t := String.Pos.Raw.extract input sr.start sr.stop
         if t.contains '\n' then return #[]
         return (closers ++ informed).map (t ++ " <;> " ++ ·)
-      -- Of the closers with fewer steps that work, the cheapest: `simp [h]` before `grind`.
-      let mut found : Option (String × Nat) := none
+      -- Of the closers with fewer steps that work, the cheapest: `simp [h]` before `grind`. Each
+      -- replays from the same goals under its own budget, so they run side by side; most fail by
+      -- running out of it.
+      let mut tasks := #[]
       for c in closers ++ informed ++ fanned do
         let .ok stx := Parser.runParserCategory s0.ci.env `tactic c "<leanperf>" | continue
         let fewer := had - min had (Steps.count kinds stx)
         if fewer == 0 then continue
         let stx := Replay.relocate r stx
-        let mut ok := true
-        let mut cost := 0
-        for (s, base) in sites.zip bases do
-          let budget ← slack base
-          let some run ← Replay.run s.ci map s.mctx s.goal stx budget | ok := false; break
-          unless run.goals.isEmpty do ok := false; break
-          cost := cost + run.heartbeats
-        if ok then
-          match found with
-          | some (b, k) => if cost < k || (cost == k && c.utf8ByteSize < b.utf8ByteSize) then found := some (c, cost)
-          | none => found := some (c, cost)
+        let attempt : IO (Option Nat) := do
+          let mut cost := 0
+          for (s, base) in sites.zip bases do
+            let budget ← slack base
+            let some run ← timed s!"shorterBlock {c.takeWhile (· != ' ')}" (Replay.run s.ci map s.mctx s.goal stx budget)
+              | return none
+            unless run.goals.isEmpty do return none
+            cost := cost + run.heartbeats
+          return some cost
+        tasks := tasks.push (c, ← IO.asTask attempt (prio := .dedicated))
+      let mut found : Option (String × Nat) := none
+      for (c, t) in tasks do
+        let .ok (some cost) := t.get | continue
+        match found with
+        | some (b, k) => if cost < k || (cost == k && c.utf8ByteSize < b.utf8ByteSize) then found := some (c, cost)
+        | none => found := some (c, cost)
       if let some (c, cost) := found then
         -- A whole block that starts on the line after its `by` moves up to that line when it fits.
         let (start, newText) := Id.run do
