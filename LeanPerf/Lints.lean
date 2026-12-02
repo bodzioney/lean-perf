@@ -63,6 +63,7 @@ def catalog : List Lint := [
   { name := "shortProjection", group := "compress", description := "Write `.1` and `.2` for `.mp` and `.mpr`", stage := .optimize, cosmetic := true },
   { name := "shortNames", group := "compress", description := "Give the locals a proof binds the shortest free names", stage := .optimize, cosmetic := true, info := true },
   { name := "foldHelper", group := "compress", description := "Fold a lemma that one theorem of the module uses, and no other module, into that theorem", stage := .optimize },
+  { name := "shortcutInstance", group := "compress", description := "Add shortcuts for expensive instance searches when they save module elaboration heartbeats", stage := .optimize },
   { name := "repeatedGoal", group := "compress", description := "Report what it costs to prove the same goal in several blocks (only with `--rules`)", stage := .optimize, optIn := true, info := true },
   { name := "shorterBlock", group := "compress", description := "Close a proof block, or its last steps, with one shorter tactic", stage := .optimize, replayed := true, info := true },
   { name := "unusedInstance", group := "compress", description := "Delete an instance argument that neither the statement nor the proof uses", stage := .cut, cosmetic := true },

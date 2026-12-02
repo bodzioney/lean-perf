@@ -15,6 +15,7 @@ import LeanPerf.Cut
 import LeanPerf.Reprove
 import LeanPerf.RepeatedGoal
 import LeanPerf.Signature
+import LeanPerf.ShortcutInstance
 
 /-!
 # Cheaper tactics and unneeded option overrides
@@ -501,6 +502,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
       only.any fun o => w == o || w.endsWith ("." ++ o) || o.endsWith ("." ++ w)
     | none => false
   let fold := enabled "foldHelper"
+  let shortcut := enabled "shortcutInstance"
+  let mut instanceProblems : ShortcutInstance.Groups := {}
   let needInfo := compression.isSome || lints.any (·.info)
   -- Joining lines needs only the parser state, which declarations do not change.
   let parseOnly := lints.any (·.group == "layout") && lints.all (·.group == "layout") &&
@@ -536,7 +539,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
     | .error e =>
       -- Without the declarations, a command that names one fails; parsing does not need it.
       unless parseOnly do res := { res with errors := res.errors.push (← e.toMessageData.toString) }
-      if proposer.isSome || fold then records := records.push { cmd, ctx, before, after := before }
+      if proposer.isSome || fold || shortcut then records := records.push { cmd, ctx, before, after := before }
     | .ok ((), after) =>
       -- What the command cost to elaborate bounds what replaying its steps may cost.
       let spent := (← IO.getNumHeartbeats) - h0
@@ -552,7 +555,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         let costly := (res.costly.push ((label.take 100).toString,
           (ictx.fileMap.toPosition r.start).line, spent, ms)).qsort (·.2.2.2 > ·.2.2.2)
         res := { res with costly := costly.extract 0 50 }
-      if proposer.isSome || fold then
+      if proposer.isSome || fold || shortcut then
         records := records.push { cmd, ctx, before, after := if after.messages.hasErrors then before else after
                                   heartbeats := spent }
       if after.messages.hasErrors then
@@ -560,6 +563,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           if m.severity == .error && res.errors.size < 5 && !parseOnly then
             res := { res with errors := res.errors.push s!"{m.pos.line}:{m.pos.column + 1}: {← m.data.toString}" }
       else
+        if shortcut && ms ≥ 20 then
+          instanceProblems ← ShortcutInstance.scan instanceProblems (records.size - 1) cmd ctx before
         let el : Elaborated := { input, map := ictx.fileMap, fileName, cmd, pctx, ctx, before, after, spent
                                  trees := after.infoState.trees.toArray.map (Replay.withEnv before.env) }
         let tgt := targeted cmd
@@ -651,6 +656,9 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           message := s!"Move the proof of `{(Fold.nameAt records t).getD .anonymous}` into `{(Fold.nameAt records w).getD .anonymous}`, which only applies it" } }
       | some errs =>
         if debug then IO.eprintln s!"merge wrapper {t} {w} rejected: {errs.toList.take 2}"
+  if shortcut && res.errors.isEmpty then
+    if let some edit ← ShortcutInstance.edit input records instanceProblems minSaving targeted then
+      res := { res with edits := res.edits.push edit }
   -- A proposer rewrites groups of commands, which it sees only once the module is elaborated.
   if let some p := proposer then
     let groups := (Propose.groups input records (Std.HashSet.ofArray external)).filter fun (a, b, _, _) =>

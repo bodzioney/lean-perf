@@ -1,0 +1,349 @@
+import LeanPerf.Edit
+import LeanPerf.Propose
+
+/-! # Shortcut instances
+
+Expensive instance searches can recur in successive commands. We use Lean's structured trace to
+find the problems, then check the cost and theorem statements of the suffix with shortcuts in it.
+-/
+
+open Lean Elab Meta
+
+namespace LeanPerf.ShortcutInstance
+
+/-- Read the expression carried by a lazy trace message without delaborating it to text. -/
+private partial def expressions (msg : MessageData) (ctx : PPContext) : BaseIO (Array Expr) := do
+  match msg with
+  | .withContext c m =>
+    expressions m { ctx with env := c.env, lctx := c.lctx, mctx := c.mctx, opts := c.opts }
+  | .withNamingContext n m =>
+    expressions m { ctx with currNamespace := n.currNamespace, openDecls := n.openDecls }
+  | .tagged _ m | .nest _ m | .group m => expressions m ctx
+  | .compose a b => return (← expressions a ctx) ++ (← expressions b ctx)
+  | .ofLazy f _ =>
+    -- MessageData.ofExpr sends its Expr to this hook when the lazy message is forced.
+    let capture (c : PPContext) (e : Expr) : IO FormatWithInfos :=
+      pure ⟨.nil, (∅ : PrettyPrinter.InfoPerPos).insert 0 (.ofTermInfo {
+        elaborator := .anonymous, stx := .missing, lctx := c.lctx,
+        expectedType? := none, expr := (instantiateMVarsCore c.mctx e).1 })⟩
+    let env := ppExt.modifyState ctx.env ({ · with ppExprWithInfos := capture })
+    let ctx := { ctx with env, opts := ctx.opts.setBool `pp.raw false }
+    if let some (.ofFormatWithInfos data) := (← f (some ctx)).get? MessageData then
+      if let some (.ofTermInfo ti) := data.infos.get? 0 then
+        return #[ti.expr]
+    return #[]
+  | _ => return #[]
+
+/-- One successful search, with the context in which its problem and answer were recorded. -/
+private structure Search where
+  type : Expr
+  value : Expr
+  ctx : PPContext
+  ms : Float
+
+/-- Read the untimed result trace attached to a synthesis search. -/
+private partial def answer (msg : MessageData) (ctx : PPContext) : BaseIO (Option Expr) := do
+  match msg with
+  | .withContext c m => answer m { ctx with env := c.env, lctx := c.lctx, mctx := c.mctx, opts := c.opts }
+  | .withNamingContext n m =>
+    answer m { ctx with currNamespace := n.currNamespace, openDecls := n.openDecls }
+  | .trace d body _ =>
+    if d.cls == `Meta.synthInstance && d.result?.isNone then
+      return ← result body ctx
+    return none
+  | _ => return none
+where
+  result (msg : MessageData) (ctx : PPContext) : BaseIO (Option Expr) := do
+    match msg with
+    | .withContext c m => result m { ctx with env := c.env, lctx := c.lctx, mctx := c.mctx, opts := c.opts }
+    | .withNamingContext _ m => result m ctx
+    | .compose (.ofFormatWithInfos label) body =>
+      if (label.fmt.pretty 80).startsWith "result " then
+        if let #[value] ← expressions body ctx then return some value
+      return none
+    | _ => return none
+
+/-- Find timed successful searches and their direct result messages. -/
+private partial def searches (msg : MessageData) (ctx : PPContext) (acc : Array Search) :
+    BaseIO (Array Search) := do
+  match msg with
+  | .withContext c m =>
+    searches m { ctx with env := c.env, lctx := c.lctx, mctx := c.mctx, opts := c.opts } acc
+  | .withNamingContext n m =>
+    searches m { ctx with currNamespace := n.currNamespace, openDecls := n.openDecls } acc
+  | .tagged _ m | .nest _ m | .group m => searches m ctx acc
+  | .compose a b => searches b ctx (← searches a ctx acc)
+  | .trace data msg children =>
+    let ms := (data.stopTime - data.startTime) * 1000
+    let mut acc := acc
+    if data.cls == `Meta.synthInstance && ms ≥ 20 && (data.result? matches some .success) then
+      if let #[type] ← expressions msg ctx then
+        for child in children.reverse do
+          if let some value ← answer child ctx then
+            acc := acc.push { type, value, ctx, ms }
+            break
+    children.foldlM (fun acc m => searches m ctx acc) acc
+  | _ => return acc
+
+/-- Close the problem over the locals used by its type and the instances used by its answer. -/
+private def close (search : Search) : MetaM (Option Expr) := do
+  let value ← instantiateMVars search.value
+  let value ← if value.hasFVar then zetaReduce value else pure value
+  let mut target ← instantiateMVars search.type
+  if target.hasMVar then
+    unless ← isDefEq target (← inferType value) do return none
+    target ← instantiateMVars target
+  if target.hasFVar then target ← zetaReduce target
+  if target.hasMVar || value.hasMVar || target.hasSorry || value.hasSorry then return none
+  let mut needed := collectFVars {} target
+  let mut lctx ← getLCtx
+  let usedByValue := (collectFVars {} value).fvarIds
+  for id in usedByValue do
+    if let some d := lctx.find? id then
+      if d.binderInfo.isInstImplicit then
+        needed := collectFVars needed d.toExpr
+  let mut binders := #[]
+  for d? in lctx.decls.toArray.reverse do
+    let some d := d? | continue
+    unless needed.fvarSet.contains d.fvarId do continue
+    if d.isLet then return none
+    let type ← zetaReduce (← instantiateMVars d.type)
+    needed := collectFVars needed type
+    let bi := if d.binderInfo.isInstImplicit then BinderInfo.instImplicit else BinderInfo.implicit
+    lctx := (lctx.setType d.fvarId type).setBinderInfo d.fvarId bi
+    binders := binders.push d.toExpr
+  -- A proof-only ordinary hypothesis cannot be synthesized by an instance.
+  unless usedByValue.all needed.fvarSet.contains do return none
+  let mut used : NameSet := {}
+  for (x, i) in binders.reverse.zipIdx do
+    let name := (lctx.get! x.fvarId!).userName.eraseMacroScopes
+    let name := if name.isStr && !name.hasMacroScopes && !name.isInternalDetail && !used.contains name then
+      name else Name.mkSimple s!"x{i}"
+    if used.contains name then return none
+    used := used.insert name
+    lctx := lctx.setUserName x.fvarId! name
+  let type ← withLCtx lctx #[] do mkForallFVars binders.reverse target
+  if type.hasMVar || type.hasFVar then return none
+  return some (Propose.withoutMetadata type)
+
+/-- Rename universe parameters in order of occurrence. -/
+private def normLevels (e : Expr) : Expr :=
+  let params := (collectLevelParams {} e).params
+  e.instantiateLevelParams params.toList ((List.range params.size).map fun i => mkLevelParam (.num `u i))
+
+/-- Use bound indices and ignore names when grouping searches. -/
+private def key (type : Expr) : MetaM ExprStructEq := do
+  let e ← Core.transform type (post := fun e => return .done (match e with
+    | .forallE _ d b bi => .forallE .anonymous d b bi
+    | .lam _ d b bi => .lam .anonymous d b bi
+    | .letE _ t v b nondep => .letE .anonymous t v b nondep
+    | e => e))
+  return ⟨normLevels e⟩
+
+private structure Group where
+  type : Expr
+  first : Nat
+  sites : Array (Nat × Float)
+  total : Float
+  peak : Float
+
+/-- The expensive instance problems observed so far. -/
+abbrev Groups := Std.HashMap ExprStructEq Group
+
+/-- Profile a command from its original state so tracing does not count toward its baseline or
+    affect the state used by subsequent commands. -/
+def scan (groups : Groups) (index : Nat) (cmd : Syntax) (ctx : Command.Context)
+    (before : Command.State) : IO Groups := do
+  let opts := before.scopes.head!.opts
+  let opts := trace.profiler.threshold.set (opts.setBool `trace.profiler true) 20
+    |>.setBool `trace.profiler.useHeartbeats false |>.setBool `trace.profiler.serve false
+    |>.erase `trace.profiler.output |>.setBool `trace.Meta.synthInstance true
+  let opts := [`apply, `instances, `tryResolve, `answer, `resume].foldl
+    (fun opts n => opts.setBool (`trace.Meta.synthInstance ++ n) false) opts
+  let before := { before with
+    scopes := before.scopes.modifyHead ({ · with opts })
+    infoState := { enabled := false } }
+  let .ok ((), after) ← ((Command.elabCommandTopLevel cmd).run ctx |>.run before).toIO'
+    | return groups
+  if after.messages.hasErrors then return groups
+  let mut groups := groups
+  for msg in after.messages.toList do
+    for search in ← searches msg.data { env := before.env } #[] do
+      let c := search.ctx
+      let action : MetaM (Option (Expr × ExprStructEq)) := do
+        let some type ← close search | return none
+        return some (type, ← key type)
+      let result ← try
+          pure (← (action.run' { lctx := c.lctx } { mctx := c.mctx }).toIO
+            { fileName := ctx.fileName, fileMap := ctx.fileMap, maxHeartbeats := 0
+              options := c.opts.setBool `trace.profiler false |>.setBool `trace.Meta.synthInstance false }
+            { env := c.env }).1
+        catch _ => pure none
+      let some (type, k) := result | continue
+      groups := groups.alter k fun
+        | some g => some { g with
+            sites := match g.sites.back? with
+              | some (i, ms) => if i == index then g.sites.set! (g.sites.size - 1) (i, ms + search.ms)
+                  else g.sites.push (index, search.ms)
+              | none => #[(index, search.ms)]
+            total := g.total + search.ms
+            peak := max g.peak search.ms }
+        | none => some { type, first := index, sites := #[(index, search.ms)], total := search.ms, peak := search.ms }
+  return groups
+
+private structure Shortcut where
+  name : Name
+  type : Expr
+  text : String
+  problem : String
+
+private inductive Printing where
+  | compact | typed | explicit
+
+/-- Print the closed type as an instance signature in the insertion scope. -/
+private def render (type : Expr) (first : Propose.Record) (printing : Printing) :
+    IO (Option (String × String)) := do
+  let scope := first.before.scopes.head!
+  let action : MetaM (String × String) := forallTelescope type fun xs body => do
+    let mut binders := ""
+    for x in xs do
+      let d ← x.fvarId!.getDecl
+      let ty := (← ppExpr d.type).pretty 100000
+      if d.binderInfo.isInstImplicit then
+        binders := binders ++ s!" [{d.userName} : {ty}]"
+      else
+        binders := binders ++ " {" ++ s!"{d.userName} : {ty}" ++ "}"
+    let problem := (← ppExpr body).pretty 100000
+    return (s!"{binders} : {problem} := inferInstance", problem)
+  let opts := scope.opts.setBool `pp.universes false |>.setBool `pp.raw false
+  let opts := match printing with
+    | .compact => opts
+    | .typed => opts.setBool `pp.funBinderTypes true |>.setBool `pp.coercions.types true
+    | .explicit => opts.setBool `pp.fullNames true |>.setBool `pp.explicit true
+  try
+    return some (← action.run'.toIO
+      { fileName := first.ctx.fileName, fileMap := first.ctx.fileMap, options := opts,
+        currNamespace := scope.currNamespace, openDecls := scope.openDecls, maxHeartbeats := 0 }
+      { env := first.before.env }).1
+  catch _ => return none
+
+/-- Elaborate the shortcut before accepting its printed type. -/
+private def prepare (g : Group) (first : Propose.Record) (before : Command.State)
+    (debug : Bool) (name := "") : IO (Option (Shortcut × Command.State)) := do
+  unless g.type.getUsedConstants.all before.env.contains do
+    if debug then IO.eprintln s!"shortcut at command {g.first}: type refers to unavailable declarations"
+    return none
+  for printing in [Printing.compact, .typed, .explicit] do
+    let some (sig, problem) ← render g.type first printing
+      | if debug then IO.eprintln s!"shortcut at command {g.first}: unable to print its type"
+        continue
+    for modifier in if before.scopes.head!.isNoncomputable then [""] else ["", "noncomputable "] do
+      let text := modifier ++ "instance" ++ name ++ sig ++ "\n\n"
+      match ← Propose.elabAll text first.ctx before with
+      | .error errs =>
+        if debug then
+          IO.eprintln s!"shortcut {(problem.take 200).toString}: {(errs[0]?.getD "").take 400}"
+      | .ok after =>
+        for (name, info) in after.env.constants.map₂.toList do
+          if before.env.contains name || !isInstanceCore after.env name then continue
+          let type := Propose.withoutMetadata info.type
+          if !(normLevels type).equal (normLevels g.type) || !(info.value? true).any (!·.hasSorry) then
+            if debug then IO.eprintln s!"shortcut {(problem.take 200).toString}: printed type changed or contains sorry"
+            continue
+          return some ({ name, type, text, problem }, after)
+        if debug then IO.eprintln s!"shortcut {(problem.take 200).toString}: no instance with the expected type"
+  return none
+
+/-- Whether the commands are in the same still-open namespace and section. -/
+private def sameScope (records : Array Propose.Record) (a b : Nat) : Bool := Id.run do
+  let (some first, some last) := (records[a]?, records[b]?) | return false
+  let scope := first.before.scopes
+  let other := last.before.scopes
+  return scope.length == other.length && scope.head!.currNamespace == other.head!.currNamespace &&
+    (records.extract (min a b) (max a b + 1)).all (fun r => r.before.scopes.length ≥ scope.length)
+
+/-- Try a group at its earliest site. Return one insertion only after checking the entire suffix. -/
+private def attempt (input : String) (records : Array Propose.Record) (groups : Array Group)
+    (baselines : IO.Ref (Std.HashMap Nat Nat)) (minSaving : Nat) (debug : Bool) : IO (Option Edit) := do
+  let some a := groups.map (·.first) |>.min? | return none
+  let some first := records[a]? | return none
+  let some last := records.back? | return none
+  let some range := first.cmd.getRange? (canonicalOnly := true)
+    | if debug then IO.eprintln s!"shortcut: no source range for command {a}"
+      return none
+  let pos := range.start
+  unless groups.all (sameScope records a ·.first) do return none
+  let mut before := first.before
+  let mut shortcuts := #[]
+  for g in groups do
+    let some (shortcut, after) ← prepare g first before debug | return none
+    if last.after.env.contains shortcut.name then
+      -- Reserving an anonymous name here could rename a later instance in the original suffix.
+      let ns := first.before.scopes.head!.currNamespace
+      let mut i := 1
+      let fresh (i : Nat) := Name.mkSimple s!"leanperfShortcut{i}"
+      while [before.env, last.after.env].any (fun env =>
+          let n := ns ++ fresh i
+          env.contains n || env.contains (mkPrivateName env n)) do
+        i := i + 1
+      let some (shortcut, after) ← prepare g first before debug s!" {fresh i}" | return none
+      before := after
+      shortcuts := shortcuts.push shortcut
+    else
+      before := after
+      shortcuts := shortcuts.push shortcut
+  let keep := last.after.env.constants.map₂.toList.toArray.filterMap fun (n, info) =>
+    if !first.before.env.contains n && !Replay.generated n && (info matches .thmInfo _) then some n else none
+  let insertion := String.join (shortcuts.toList.map (·.text))
+  let suffix := String.Pos.Raw.extract input pos input.rawEndPos
+  -- The verifier elides info trees. Measure the original the same way when another lint needed them.
+  let base ← if first.before.infoState.enabled then do
+    if let some base := (← baselines.get)[a]? then pure base
+    else
+      let start ← IO.getNumHeartbeats
+      let .ok _ ← Propose.elabAll suffix first.ctx first.before | return none
+      let base := (← IO.getNumHeartbeats) - start
+      baselines.modify (·.insert a base)
+      pure base
+    else pure ((records.extract a records.size).foldl (· + ·.heartbeats) 0)
+  let required := max ((← Steps.tolerance base) + 1) minSaving
+  if base ≤ required then return none
+  match ← Propose.verifyCost (insertion ++ suffix) first.ctx first.before last.after keep
+      (budget := some (base - required)) (added := shortcuts.map fun s => (s.name, s.type)) with
+  | .error errs =>
+    if debug then IO.eprintln s!"shortcut group rejected: {errs.toList.take 2}"
+    return none
+  | .ok cost =>
+    let saved := base - cost
+    let names := ", ".intercalate (shortcuts.toList.map fun s => s!"`{s.problem}`")
+    return some { rule := "shortcutInstance", range := ⟨pos, pos⟩, newText := insertion, saved
+                  message := s!"Add shortcut instances for {names}, saving {saved / 1000} heartbeats" }
+
+/-- Try the qualifying shortcuts together, then accumulate individually profitable shortcuts in
+    estimated saving order. Each retained addition must improve on the previous verified span. -/
+def edit (input : String) (records : Array Propose.Record) (groups : Groups) (minSaving : Nat)
+    (targeted : Syntax → Bool) : IO (Option Edit) := do
+  let debug ← debugging "shortcut"
+  let candidates := groups.valuesArray.filter fun g =>
+    g.total ≥ 100 && (g.sites.size ≥ 2 || g.sites.any (·.2 ≥ 200)) &&
+      g.sites.any (fun (i, _) => records[i]?.any (targeted ·.cmd))
+  let candidates := candidates.qsort fun a b =>
+    a.total - a.peak > b.total - b.peak ||
+      (a.total - a.peak == b.total - b.peak && a.first < b.first)
+  if debug then IO.eprintln s!"shortcut: {groups.size} measured problems, {candidates.size} candidates"
+  if candidates.isEmpty then return none
+  let baselines ← IO.mkRef {}
+  if let some e ← attempt input records candidates baselines minSaving debug then return some e
+  if candidates.size == 1 then return none
+  let mut accepted : Array (Array Group × Edit) := #[]
+  for candidate in candidates do
+    if let some i := accepted.findIdx? fun (gs, _) => gs[0]?.any (sameScope records candidate.first ·.first) then
+      let (chosen, best) := accepted[i]!
+      let group := chosen.push candidate
+      if let some result ← attempt input records group baselines minSaving debug then
+        if best.saved < result.saved then accepted := accepted.set! i (group, result)
+    else if let some result ← attempt input records #[candidate] baselines minSaving debug then
+      accepted := accepted.push (#[candidate], result)
+  return (accepted.map (·.2) |>.qsort (·.saved > ·.saved))[0]?
+
+end LeanPerf.ShortcutInstance

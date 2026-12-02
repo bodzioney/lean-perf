@@ -62,7 +62,7 @@ private def premisesOf (env : Environment) (scope : Command.Scope) (ctx : Comman
   catch _ => return #[]
 
 /-- Elaborate the commands of `text` from `before`. The final state, or what went wrong. -/
-private def elabAll (text : String) (ctx : Command.Context) (before : Command.State) :
+def elabAll (text : String) (ctx : Command.Context) (before : Command.State) :
     IO (Except (Array String) Command.State) := do
   let ictx := Parser.mkInputContext text ctx.fileName
   let mut s := { before with messages := {}, infoState := { enabled := false } }
@@ -86,12 +86,17 @@ private def elabAll (text : String) (ctx : Command.Context) (before : Command.St
     return s!"{m.pos.line}:{m.pos.column}: {← m.data.toString}"
   return if errs.isEmpty then .ok s else .error errs
 
-/-- Elaborate `text` in place of commands that took `before` to `after`. The raw heartbeats it took
-    when the theorems in `keep` have the statements they had, no other constant is new, no proof
-    has `sorry` or an axiom beyond Lean's standard ones that the original does not use, and it fits
-    `budget`; otherwise what is wrong, for the proposer. -/
+/-- Remove source and elaborator annotations before comparing types read during elaboration. -/
+partial def withoutMetadata (e : Expr) : Expr :=
+  e.replace fun e => if e.isMData then some (withoutMetadata e.consumeMData) else none
+
+/-- Elaborate `text` in place of commands that took `before` to `after`. Return the raw heartbeats
+    when the theorems in `keep` retain their statements, any new named constants are listed in
+    `added` with their expected types, no proof has `sorry` or introduces a nonstandard axiom,
+    and the cost fits `budget`. Otherwise return the errors. -/
 def verifyCost (text : String) (ctx : Command.Context) (before after : Command.State)
-    (keep : Array Name) (docs := false) (budget : Option Nat := none) : IO (Except (Array String) Nat) := do
+    (keep : Array Name) (docs := false) (budget : Option Nat := none)
+    (added : Array (Name × Expr) := #[]) : IO (Except (Array String) Nat) := do
   let h0 ← IO.getNumHeartbeats
   let s ← match ← elabAll text ctx before with
     | .ok s => pure s
@@ -101,8 +106,13 @@ def verifyCost (text : String) (ctx : Command.Context) (before after : Command.S
     if used > b then
       return .error #[s!"it elaborates in {used / 1000} heartbeats, more than the original's {b / 1000}; find a faster proof"]
   let original := after.env.constants.map₂
+  for (name, type) in added do
+    let some info := s.env.find? name | return .error #[s!"missing new declaration `{name}`"]
+    if !(withoutMetadata info.type).equal type || !(info.value? true).any (!·.hasSorry) then
+      return .error #[s!"the new declaration `{name}` changed type or uses `sorry`"]
   for (n, info') in s.env.constants.map₂.toList do
     if before.env.contains n || Replay.generated n then continue
+    if added.any (·.1 == n) then continue
     unless original.contains n do
       return .error #[s!"`{n}` is new; declare no names besides the original ones"]
     if let .thmInfo t := info' then

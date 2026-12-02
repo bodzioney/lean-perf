@@ -1052,6 +1052,54 @@ def foldedHelpers : IO Unit := withFixture fun r => do
     check (!has t s) s!"{s} should be folded\n{t}"
   ok (← sh "lake" #["env", "lean", path.toString] r)
 
+/-- A repeated expensive search gets a checked shortcut, and a cheap module gets no edit. -/
+def shortcutInstances : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "Shortcut.lean"
+  let options := "set_option maxRecDepth 8192\nset_option synthInstance.maxHeartbeats 0\n" ++
+    "set_option synthInstance.maxSize 8192\n"
+  let setup := options ++
+    "class Chain (n : Nat) where\n  witness : True\n" ++
+    "instance : Chain 0 := ⟨True.intro⟩\n" ++
+    "instance {n : Nat} [Chain n] : Chain (Nat.succ n) := ⟨True.intro⟩\n"
+  let uses := "theorem first : True := (inferInstance : Chain 1600).witness\n" ++
+    "instance chain1900 : Chain 1900 := ⟨True.intro⟩\n" ++
+    "theorem second : True := (inferInstance : Chain 1600).witness\n" ++
+    "instance chain1901 : Chain 1901 := ⟨True.intro⟩\n" ++
+    "theorem third : True := (inferInstance : Chain 1600).witness\n"
+  IO.FS.writeFile path (setup ++ uses)
+  let flags := #["--compress", "--rules", "shortcutInstance", "--apply", path.toString]
+  let o ← run flags r
+  ok o
+  hasErr o "shortcutInstance:"
+  hasErr o "`Chain 1600`, saving "
+  let saved := ((o.err.splitOn "saving ")[1]?.getD "").takeWhile Char.isDigit |>.toString.toNat?
+  check (saved.any (· > 0)) o.err
+  let result ← IO.FS.readFile path
+  check (result == setup ++ "instance : Chain 1600 := inferInstance\n\n" ++ uses) result
+  ok (← sh "lake" #["env", "lean", path.toString] r)
+  let localSetup := options ++
+    "namespace Local\nclass Seed (α : Type) where\n  witness : True\n" ++
+    "class Chain (α : Type) (n : Nat) where\n  witness : True\n" ++
+    "instance {α : Type} [h : Seed α] : Chain α 0 := ⟨h.witness⟩\n" ++
+    "instance {α : Type} {n : Nat} [h : Chain α n] : Chain α (Nat.succ n) := ⟨h.witness⟩\n" ++
+    "section\nvariable (α : Type) [seed : Seed α]\ninclude seed\n\n"
+  let localUses := String.join ((List.range 8).map fun i =>
+    s!"theorem use{i} : True := (inferInstance : Chain α 1600).witness\n") ++ "end\nend Local\n"
+  IO.FS.writeFile path (localSetup ++ localUses)
+  let o ← run flags r
+  ok o
+  hasErr o "`Chain α 1600`, saving "
+  let result ← IO.FS.readFile path
+  let expected := "instance {α : Type} [seed : Seed α] : Chain α 1600 := inferInstance\n\n"
+  check (result == localSetup ++ expected ++ localUses) result
+  ok (← sh "lake" #["env", "lean", path.toString] r)
+  let cheap := "theorem cheap : True := trivial\n"
+  IO.FS.writeFile path cheap
+  let o ← run flags r
+  ok o
+  hasErr o "0 edits"
+  check ((← IO.FS.readFile path) == cheap) o.err
+
 /-- A `Try this:` suggestion that Lean wrapped at its own width keeps parsing where it lands: after
     an inline `by`, its second line moves past the tactic block's column (issue #1). -/
 def wrappedSuggestions : IO Unit := withFixture fun r => do
@@ -1445,6 +1493,89 @@ def permutedStatements : IO Unit := withFixture fun r => do
   check (has (← IO.FS.readFile p) star) "a star graph matched a directed path"
   ok (← sh "lake" #["env", "lean", p.toString] r)
 
+def publicImportedTheorems : IO Unit := withFixture fun r => do
+  IO.FS.writeFile (r / "Fixture" / "PublicFacts.lean") ("module\npublic section\n" ++
+    "axiom Mark : Nat → Prop\naxiom allMarked (n : Nat) : Mark n\n" ++
+    "theorem mark (n : Nat) : Mark n := allMarked n\n" ++
+    "axiom Separate : Prop\naxiom bare : Separate\n")
+  ok (← sh "lake" #["build", "Fixture.PublicFacts"] r)
+  let p := r / "Fixture" / "Consumer.lean"
+  let bare := "theorem fromBare : Separate := bare\n"
+  IO.FS.writeFile p ("module\npublic import Fixture.PublicFacts\npublic section\n" ++
+    "theorem fixed : Mark 7 := allMarked 7\n" ++
+    "theorem copy (n : Nat) : Mark n := allMarked n\n" ++ bare)
+  let o ← run #["--dedup-pass", "elaborate", "--check", "--apply", p.toString] r
+  ok o; hasErr o "copy restates mark"
+  hasErr o "fixed is a special case of mark"
+  check (has (← IO.FS.readFile p) bare) "an imported axiom was offered as a theorem"
+
+def predicateClosure : IO Unit := withFixture fun r => do
+  let base := r / "Fixture" / "Fold.lean"
+  IO.FS.writeFile base ("module\npublic section\naxiom foldNat : List Nat → Nat\n" ++
+    "axiom closedFold (p : Nat → Prop) (zero : p 0) (step : ∀ n, p n → p (Nat.succ n)) (l : List Nat) : p (foldNat l)\n" ++
+    "theorem fold_ind (p : Nat → Prop) (zero : p 0) (step : ∀ n, p n → p (Nat.succ n)) (l : List Nat) : p (foldNat l) := closedFold p zero step l\n")
+  ok (← sh "lake" #["build", "Fixture.Fold"] r)
+  let p := r / "Fixture" / "Closure.lean"
+  let missing := "theorem missing (xs : List Nat) : Other (foldNat xs) := otherWitness _\n"
+  IO.FS.writeFile p ("module\nimport Fixture.Fold\naxiom Closed : Nat → Nat → Prop\naxiom seed (k : Nat) : Closed k 0\n" ++
+    "axiom Ready : Nat → Nat → Prop\n" ++
+    "axiom prepare (k n : Nat) : Closed k n → Ready k n\n" ++
+    "axiom grow (k n : Nat) : Ready k n → Closed k (Nat.succ n)\n" ++
+    "theorem atZero (k : Nat) : Closed k 0 := seed k\n" ++
+    "theorem step1 (k n : Nat) (h : Closed k n) : Ready k n := prepare k n h\n" ++
+    "theorem step2 (k n : Nat) (h : Ready k n) : Closed k (Nat.succ n) := grow k n h\n" ++
+    "theorem fromFold (k : Nat) : ∀ xs, Closed k (foldNat xs) := fun xs => closedFold _ (seed _) (fun n h => grow k n (prepare k n h)) xs\n" ++
+    "axiom Other : Nat → Prop\naxiom otherWitness (n : Nat) : Other n\n" ++ missing)
+  let result ← run #["--dedup-pass", "elaborate", "--rules", "specialCase", "--check", "--apply", p.toString] r
+  ok result; hasErr result "fromFold is a special case of fold_ind"
+  let text ← IO.FS.readFile p
+  let replacement := ((text.splitOn "theorem fromFold").getLast!).splitOn "axiom Other" |>.head!
+  check (has replacement "fold_ind" && has replacement "step1" && has replacement "step2") replacement
+  check (has text missing) text
+
+def witnessMapping : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "WitnessMap.lean"
+  IO.FS.writeFile path ("axiom A : Type\naxiom B : Type\naxiom P : A → Prop\naxiom Q : B → Prop\n" ++
+    "axiom f : A → B\naxiom bridge : ∀ x, P x → Q (f x)\n" ++
+    "theorem mapped (source : ∃ x, P x) : ∃ y, Q y := by\n" ++
+    "  obtain ⟨x, hx⟩ := source\n  exact ⟨f x, bridge x hx⟩\n" ++
+    "axiom T : A → Prop\naxiom step : ∀ x, P x → T x\n" ++
+    "theorem same (source : ∃ x, P x) : ∃ y, T y := by\n" ++
+    "  obtain ⟨x, hx⟩ := source\n  exact ⟨x, step x hx⟩\n" ++
+    "axiom dep : ∀ x, P x → B\naxiom valid : ∀ x hx, Q (dep x hx)\n" ++
+    "theorem dependent (source : ∃ x, P x) : ∃ y, Q y := by\n" ++
+    "  obtain ⟨x, hx⟩ := source\n  exact ⟨dep x hx, valid x hx⟩\n")
+  let o ← run #["--compress", "--rules", "reuseProof", "--check", "--apply", path.toString] r
+  ok o
+  let text ← IO.FS.readFile path
+  check (has text "imp'" && has text "bridge" && has text "imp " && has text "step") text
+  let dep := (text.splitOn "theorem dependent").getLast!
+  check (!has dep "imp'") dep
+  ok (← sh "lake" #["env", "lean", path.toString] r)
+
+def proofFamilies : IO Unit := withFixture fun r => do
+  let experiment := (← root) / "experiments" / "ProofFamilies.lean"
+  let dir := r / "Family"
+  IO.FS.createDirAll dir
+  let a := dir / "Left.lean"
+  let b := dir / "Right.lean"
+  let ctx := r / "Context.lean"
+  IO.FS.writeFile ctx "import Lean\ndef pick (T : Type) [Inhabited T] (_ : Unit) : T := default\n"
+  let proof := " := by\n  exact Eq.trans (Eq.symm (Eq.refl _)) (Eq.trans (Eq.refl _) (Eq.refl _))\n"
+  IO.FS.writeFile a ("theorem leftPick : pick Nat () = pick Nat ()" ++ proof)
+  IO.FS.writeFile b ("theorem rightPick : pick Bool () = pick Bool ()" ++ proof)
+  let args := #["env", "lean", "--run", experiment.toString]
+  let lift := args ++ #["lift", r.toString, ctx.toString, a.toString ++ "#leftPick", b.toString ++ "#rightPick"]
+  let pos ← sh "lake" lift (← root)
+  ok pos; hasOut pos "[Inhabited R]"; hasOut pos "sharedProof"
+  check (has (← IO.FS.readFile a) "pick Nat") "preview modified its input"
+  IO.FS.writeFile ctx "import Lean\ndef marked (T : Type) (_ : Unit) : Prop := T = Nat ∨ T = Bool\n"
+  IO.FS.writeFile a "theorem leftPick : marked Nat () := Or.inl rfl\n"
+  IO.FS.writeFile b "theorem rightPick : marked Bool () := Or.inr rfl\n"
+  let neg ← sh "lake" lift (← root)
+  hasErr neg "no common single-carrier theorem verified"
+  check (neg.code != 0 && neg.out.isEmpty) neg.out
+
 def tests : List (String × IO Unit) := [
   ("checked preview", checkedPreview), ("static apply never loads the project", staticApplyNeverLoadsTheProject),
   ("reflexivity term", reflexivityTerm), ("failed check preserves source", failedCheckPreservesSource),
@@ -1461,7 +1592,7 @@ def tests : List (String × IO Unit) := [
   ("unneeded seals", unneededSeals), ("tactic cache and dependency skeletons", tacticCache),
   ("parallel tactic replay", parallelReplays), ("arithmetic premise selection", arithmeticPremises),
   ("explicit arithmetic premises", explicitArithmeticPremises),
-  ("proof compression", proofCompression), ("repeated goals", repeatedGoals),
+  ("proof compression", proofCompression), ("repeated goals", repeatedGoals), ("shortcut instances", shortcutInstances),
   ("maximum nonoverlapping savings", overlappingSavings), ("signature compression", signatureCompression),
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),
@@ -1470,7 +1601,9 @@ def tests : List (String × IO Unit) := [
   ("dictionary equivalence", dictionaryEquivalence), ("shortened names", shortenedNames), ("proposed rewrites", proposedRewrites), ("proposed groups", proposedGroups), ("lemma declarations", lemmaDeclarations),
   ("unused theorems", unusedTheorems), ("unused theorems for a root", rootedTheorems), ("unused theorems by namespace", unusedNamespaces), ("unused instance arguments", unusedInstances),
   ("type matching with dependent and unused arguments", matchingTypes), ("select named lints", lintSelection),
-  ("permuted dependent statements", permutedStatements)]
+  ("permuted dependent statements", permutedStatements), ("closure under predicate patterns", predicateClosure),
+  ("public imported theorem kinds", publicImportedTheorems), ("checked proof families", proofFamilies),
+  ("mapping existential witnesses", witnessMapping)]
 
 def main (args : List String) : IO UInt32 := do
   ok (← sh "lake" #["build", "leanperf"] (← root))

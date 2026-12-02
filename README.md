@@ -54,7 +54,7 @@ Run `leanperf --list-lints` to see each lint's name, mode and purpose. Pick the 
 | Make proofs build faster: cut, then optimize | `--golf [--root T,…]` | every pass that follows, in turn |
 | Run the proof lints of some pipeline stages | `--stage cut,optimize` | the lints of those stages |
 | Count heartbeats, tactic steps and declarations | `--count` | none |
-| Take tactic steps and declarations out of proofs with a checked rewrite | `--compress` | `reuseProof`, `reprove`, `unusedHave`, `redundantShow`, `unneededClassical`, `shorterBlock`, `unneededStep`, `contractPair`, `inlineHave`, `haveToRefine`, `obtainProjection`, `termExact`, `termCompile`, `simpaUsing`, `rwaAt`, `mergeRw`, `foldHelper` |
+| Shorten or speed up proofs with a checked rewrite | `--compress` | `reuseProof`, `reprove`, `unusedHave`, `redundantShow`, `unneededClassical`, `shorterBlock`, `unneededStep`, `contractPair`, `inlineHave`, `haveToRefine`, `obtainProjection`, `termExact`, `termCompile`, `simpaUsing`, `rwaAt`, `mergeRw`, `foldHelper`, `shortcutInstance` |
 | Also save bytes without changing the steps | `--compress --cosmetic` | adds `restatedType`, `redundantAscription`, `unneededErasure`, `shorterSimp`, `shortProjection`, `shortNames`, `sharedHaveBinders`, `shorterSignature`, `unusedInstance` |
 | Delete theorems nothing uses, or that the given theorems do not need, before building dependencies | `--unused [--root T,…]` | `unusedTheorem` |
 | Put continuation lines on the line they continue | `--layout` | `joinLines`, and `stripComments` when `--rules` names it |
@@ -128,6 +128,8 @@ The elaborated matcher distinguishes two useful questions. For **duplicates**, i
 
 For **specializations**, the matcher tries to construct an application of the candidate theorem with one consistent substitution. For example, a theorem requiring `Token n` and `Grant n` can use the two projections of a local `h : Token n ∧ Grant n`. If several hypotheses match, the search can revisit its first choice when a later premise fails. It permits up to 64 matching premise assignments per candidate. A `Token n` and a `Grant m` for unrelated indices do not discharge those premises together. The matcher uses no Riemann-specific names or rewrite rules.
 
+The elaborated specialization search can reconstruct `P (op …)` from an induction theorem and up to two earlier helper applications per premise. The experimental family scanner also compares proof bodies and tests whether two concrete types can share one theorem. [Proof reuse experiments](experiments/ProofReuse.md)
+
 ### The syntactic pass
 
 The syntactic pass reads source files only. It tokenizes each theorem's statement, so it does not depend on knowing the project's notation. It flattens leading `∀` binders and hypotheses written as arrows into binders, adds the section `variable`s that the statement mentions, and drops coercion arrows and redundant parentheses. It uses relative de Bruijn indices for recognized telescope and nested binders, with index zero referring to the nearest binder. It renames universes by position and orders telescope binders as the elaborated pass does. Theorems with the same result are reported as likely restatements, without a fix. The pass cannot see the dependencies' theorems, resolve names through `open` or namespaces, or infer the types of untyped binders.
@@ -169,6 +171,8 @@ The optimizer also indexes local equalities, iff statements, and order compariso
 For generated theorem statements with explicit universe arguments or coercions, `--compress` tries Lean's mathematical notation and a spelling that omits explicit universe arguments. It re-elaborates the declaration and compares its exported type structurally, including binder names, implicit and instance arguments, and the ordered universe parameters. This preserves named-argument calls from other modules. Statements containing comments keep their original text.
 
 On the 47 modules of `src/Lib/ClassField` in the Riemann project (1.5 MB of source, all dependencies built), `leanperf --compress --jobs 3` took 7.5 minutes. It proposed 490 edits in 42 files, each of which passed the whole-module check, and saved 25 KB: 473 `restatedType`, 8 `fasterTactic`, 4 `unneededClassical`, 3 `unneededErasure` and 2 `unusedHave` edits.
+
+The `reuseProof` rule recognizes a proof that opens an existential and immediately constructs another. It recovers the function on witnesses and checks a shorter application of `Exists.imp` or `Exists.imp'` in the original context.
 
 ### Redundant proof steps
 
@@ -221,6 +225,14 @@ On `LocalFields.lean` in the Riemann project, which is already golfed by thousan
 ### Folding helper lemmas
 
 Most of what separates the readable and compact editions of the Riemann development is declarations: 57% of the readable edition's theorem lines are in lemmas used only in their own file. `foldHelper` folds a theorem that only one other declaration of its module uses, directly or through other such helpers, and that no other module mentions, into that declaration. Each helper becomes a `have` at the start of the theorem's proof, with its binders, statement and proof copied and re-indented, and its uses name the `have`, including uses by dot notation such as `h.helper x`, which become `nm x h` with `h` at the helper's receiver argument. Implicit and instance binders that the theorem already binds the same way are dropped, so the `have` uses the theorem's variables, and `Type*` becomes `Type _`, since a `have` cannot be universe polymorphic. Lean then elaborates every command from the first helper to the theorem: the theorems that stay must keep their statements and docstrings, nothing new may be declared, and the span may take at most twice its heartbeats. When a group fails, each helper is tried alone. A docstring that mentions a folded helper keeps the mention.
+
+### Shortcut instances
+
+`shortcutInstance` profiles successful typeclass searches of at least 20 ms. It tries an
+`instance ... := inferInstance` for problems totaling at least 100 ms across multiple commands
+or taking at least 200 ms in one search. LeanPerf checks that the printed instance type round-trips
+and that the suffix from the insertion to the end of the module keeps its theorem statements and
+saves more elaboration heartbeats than the usual tolerance.
 
 ### The pipeline: cut, then optimize
 
