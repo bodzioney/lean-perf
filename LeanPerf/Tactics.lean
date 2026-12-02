@@ -405,32 +405,32 @@ private def commandEdits (on : String → Bool) (e : Elaborated) (minSaving : Na
   let { input, map, cmd, pctx, ctx, before, after, .. } := e
   let mut out : Array Edit := #[]
   if on "shorterSignature" then
-    if let some x ← Signature.compress input map cmd ctx before after then
+    if let some x ← timed "shorterSignature" (Signature.compress input map cmd ctx before after) then
       out := out.push (ofLsp map "shorterSignature" "Shorten the theorem statement" x)
   if on "reprove" then
-    if let some x ← Reprove.proof? input map cmd ctx before after then
+    if let some x ← timed "reprove" (Reprove.proof? input map cmd ctx before after) then
       out := out.push (ofLsp map "reprove" s!"Re-prove with {x.newText}" x)
   if let some cited := instances then
-    for r in ← Instances.edits input map cmd pctx ctx before after cited do
+    for r in ← timed "unusedInstance" (Instances.edits input map cmd pctx ctx before after cited) do
       out := out.push { rule := "unusedInstance", message := "Neither the statement nor the proof uses this instance",
                         range := r, newText := "" }
   let golf := Golf.rules.filter on
-  unless golf.isEmpty do out := out ++ (← Golf.edits input map cmd pctx ctx before after golf)
+  unless golf.isEmpty do out := out ++ (← timed "golf rules" (Golf.edits input map cmd pctx ctx before after golf))
   if on "unusedHave" then
-    if let some x ← Prune.proof? input map cmd pctx ctx before after then
+    if let some x ← timed "unusedHave" (Prune.proof? input map cmd pctx ctx before after) then
       out := out.push (ofLsp map "unusedHave" "Remove unused local proofs" x)
   let cut := Cut.rules.filter on
-  unless cut.isEmpty do out := out ++ (← Cut.edits e cut)
+  unless cut.isEmpty do out := out ++ (← timed "cut rules" (Cut.edits e cut))
   let redundant := Redundant.rules.filter on
   for t in e.trees do
     if on "fasterTactic" then
-      out := out ++ (← tacticEdits input map t minSaving bytes (statement := statementOf input cmd))
-    if on "shorterSimp" then out := out ++ (← simpEdits input map t)
+      out := out ++ (← timed "fasterTactic" (tacticEdits input map t minSaving bytes (statement := statementOf input cmd)))
+    if on "shorterSimp" then out := out ++ (← timed "shorterSimp" (simpEdits input map t))
     if on "contractPair" then
-      out := out ++ (← Blocks.contractPairs input map t (statement := statementOf input cmd) (spent := e.spent))
-    if on "unneededStep" then out := out ++ (← Blocks.unneededSteps input map t (spent := e.spent))
-    if on "shorterBlock" then out := out ++ (← Blocks.edits input map t (spent := e.spent))
-    unless redundant.isEmpty do out := out ++ (← Redundant.edits input map t redundant (spent := e.spent))
+      out := out ++ (← timed "contractPair" (Blocks.contractPairs input map t (statement := statementOf input cmd) (spent := e.spent)))
+    if on "unneededStep" then out := out ++ (← timed "unneededStep" (Blocks.unneededSteps input map t (spent := e.spent)))
+    if on "shorterBlock" then out := out ++ (← timed "shorterBlock" (Blocks.edits input map t (spent := e.spent)))
+    unless redundant.isEmpty do out := out ++ (← timed "redundant rules" (Redundant.edits input map t redundant (spent := e.spent)))
   return out
 
 /-- What the lints that reread a command without its `set_option … in` or `seal … in` propose. -/
@@ -554,6 +554,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
       -- What the command cost to elaborate bounds what replaying its steps may cost.
       let spent := (← IO.getNumHeartbeats) - h0
       let ms := (← IO.monoMsNow) - t0
+      lintTimes.modify fun m => m.insert "elaboration" (m.getD "elaboration" 0 + ms)
       res := { res with heartbeats := res.heartbeats + spent }
       timeline := timeline.push (provedAsync cmd, spent)
       let line := (cmd.getPos?.map fun p => (ictx.fileMap.toPosition p).line).getD 0
@@ -582,7 +583,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
             res := { res with errors := res.errors.push s!"{m.pos.line}:{m.pos.column + 1}: {← m.data.toString}" }
       else
         if shortcut && ms ≥ 2 * ShortcutInstance.searchFloor then
-          instanceProblems ← ShortcutInstance.scan instanceProblems (records.size - 1) cmd ctx before
+          instanceProblems ← timed "shortcutInstance scan" (ShortcutInstance.scan instanceProblems (records.size - 1) cmd ctx before)
         let el : Elaborated := { input, map := ictx.fileMap, fileName, cmd, pctx, ctx, before, after, spent
                                  trees := after.infoState.trees.toArray.map (Replay.withEnv before.env) }
         let tgt := targeted cmd
@@ -592,14 +593,14 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         if let some imports := compression then
           let mut names : NameSet := {}
           for t in el.trees do
-            let (edits, decls) ← ProofCompression.scan input ictx.fileMap t imports localProofs
+            let (edits, decls) ← timed "reuseProof" (ProofCompression.scan input ictx.fileMap t imports localProofs)
             names := names.merge decls
             if tgt then mine := mine ++ edits.map fun x => ofLsp ictx.fileMap "reuseProof" s!"Reuse {x.newText}" x
           localProofs := ProofCompression.addDecls localProofs after.env names
-        if tgt then mine := mine ++ (← overrideEdits enabled el)
+        if tgt then mine := mine ++ (← timed "unneededOption/Seal" (overrideEdits enabled el))
         -- Renaming touches every use of a name, so it waits until nothing else changes the command.
         if tgt && mine.isEmpty && enabled "shortNames" then
-          mine := mine ++ (← Golf.checkedNames input ictx.fileMap cmd pctx ctx before after after.infoState.trees.toArray)
+          mine := mine ++ (← timed "shortNames" (Golf.checkedNames input ictx.fileMap cmd pctx ctx before after after.infoState.trees.toArray))
         -- `--compress` takes steps out of proofs; a rewrite that may not, and does not, is left out.
         mine := mine.map fun e => { e with gain := (Steps.removed input cmd pctx e.range e.newText).toNat }
         mine := mine.filter fun e => !Lints.mustRemoveSteps.contains e.rule || fewerSteps input cmd pctx fileName e
@@ -608,7 +609,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         -- `by` block in a state the elaborator does not reach, as in a `calc` step.
         -- Every edit set is also checked for speed: the command must not elaborate more slowly.
         unless mine.isEmpty do
-          let kept ← Combine.check input ictx.fileMap cmd pctx ctx before after (shorter := shorter) (trials := 15) mine
+          let kept ← timed "combined check" (Combine.check input ictx.fileMap cmd pctx ctx before after (shorter := shorter) (trials := 15) mine)
           mine := kept.map (mine[·]!)
         res := { res with edits := res.edits ++ mine }
       s := { asBuilt cmd before after with infoState := { enabled := needInfo } }
@@ -621,6 +622,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
   -- What a build of the module takes, as the edits accepted so far leave it. Together they must
   -- not lengthen it beyond noise, as a fold does when it puts a slow helper's proof after its user's.
   let mut costs := records.map fun r => (provedAsync r.cmd, r.heartbeats)
+  let tFold ← IO.monoMsNow
   let spanLimit := buildSpan costs + (← Steps.tolerance (buildSpan costs))
   if enabled "foldHelper" then
     let debug ← debugging "fold"
@@ -692,8 +694,10 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           message := s!"Move the proof of `{(Fold.nameAt records t).getD .anonymous}` into `{(Fold.nameAt records w).getD .anonymous}`, which only applies it" } }
       | some errs =>
         if debug then IO.eprintln s!"merge wrapper {t} {w} rejected: {errs.toList.take 2}"
+  let dFold := (← IO.monoMsNow) - tFold
+  lintTimes.modify fun m => m.insert "foldHelper" (m.getD "foldHelper" 0 + dFold)
   if shortcut && res.errors.isEmpty then
-    if let some edit ← ShortcutInstance.edit input records instanceProblems minSaving targeted then
+    if let some edit ← timed "shortcutInstance verify" (ShortcutInstance.edit input records instanceProblems minSaving targeted) then
       res := { res with edits := res.edits.push edit }
   -- A proposer rewrites groups of commands, which it sees only once the module is elaborated.
   if let some p := proposer then
@@ -718,6 +722,9 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         res := { res with edits := res.edits.push {
           rule := "rewrite", newText := t, range := rg
           message := s!"Lean accepts the proposer's rewrite after {n} round{if n == 1 then "" else "s"}{dropped}" } }
+  if ← debugging "time" then
+    for (name, ms) in (← lintTimes.get).toArray.qsort (·.2 > ·.2) do
+      IO.eprintln s!"time {fileName}: {name} {ms} ms"
   return res
 
 end LeanPerf.Tactics

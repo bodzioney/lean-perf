@@ -17,6 +17,16 @@ namespace LeanPerf
 def debugging (topic : String) : IO Bool := do
   return ((← IO.getEnv "LEANPERF_DEBUG").getD "").splitOn "," |>.contains topic
 
+/-- The milliseconds each lint has taken in this process, for `LEANPERF_DEBUG=time`. -/
+initialize lintTimes : IO.Ref (Std.HashMap String Nat) ← IO.mkRef {}
+
+/-- Run `act`, adding the milliseconds it takes to `name`'s total in `lintTimes`. -/
+def timed (name : String) (act : IO α) : IO α := do
+  let t0 ← IO.monoMsNow
+  try act finally
+    let dt := (← IO.monoMsNow) - t0
+    lintTimes.modify fun m => m.insert name (m.getD name 0 + dt)
+
 /-- Whether a build elaborates the command's proof in a task of its own: a single `theorem`, or
     Mathlib's `lemma`, which expands to one, also after `open … in` or `set_option … in`. -/
 partial def provedAsync (cmd : Syntax) : Bool :=

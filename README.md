@@ -242,6 +242,10 @@ prints it, then with binder types and coercions, then with the annotations that 
 adds (`Box (k := 5)`), and last with every argument, until one elaborates to the type of the
 problem or one definitionally equal to it. An argument that the statement does not determine, such
 as the shape in a Riemann `SFinite (Measure.pi fun x ↦ Shape.besselHaar)`, needs the later ones.
+Each printing may take at most twice the heartbeats of the searches it replaces, about 30
+heartbeats for each millisecond of search: one that costs more saves nothing. Without that bound, a
+printing that does not elaborate ran to the module's own limit, and the pass took 10 minutes on the
+Riemann module `FilteredLimits`, for searches of under 100 ms; it now takes 30 seconds.
 
 A build elaborates each theorem's proof in a task of its own. An instance that one proof found is
 cached for the later commands when LeanPerf elaborates the module in line, but not in a build,
@@ -261,7 +265,7 @@ Every rewrite answers to the cost model of the [goal](#goal). Where several rewr
 
 Heartbeats in all are not the whole cost. A build proves each theorem in a task of its own, beside the commands after it, on a pool of threads, so moving work from one declaration to another can make a build slower without adding any. LeanPerf models a build from each command's heartbeats (`buildSpan`): commands run in order, and each proof goes to the first of eight threads that is free, including after `open … in`. A fold of helpers, a shortcut instance or a proposer's rewrite must not lengthen the modelled build beyond the usual noise tolerance. Folding the slowest proof of the Riemann module `AdjointThetaLift` (141,000 heartbeats) into its only user (33,000) saved heartbeats, but the build took 9.78 s instead of 9.09 s. With the check, the module's other five folds stay, and it builds in 9.03 s. On the ten costliest Riemann modules, the model's ratio before and after `--golf` follows the build's wall time to within 0.11, and it gets every direction right. `--count` and `--golf` report the longest path beside the total, and `--top` says what ends each file's build: the commands that run in order, or one proof, which is then the one worth speeding up. In `ValuationAtNonSplitPrimes`, a build waits for `exists_lift_eq_chain_scaledHeckeOperator`, 83,000 heartbeats that start 24,000 into the build, when a thread is free, while the commands in order take 1,700.
 
-`--stage cut,optimize` runs the proof lints of the stages it names in one elaborated pass. `--cosmetic` adds the byte-only lints and `--layout` to each round of optimize, and `--strip-comments` first deletes the comments inside declarations. `--keep-unused` keeps the theorems that nothing uses, as for a library whose users are elsewhere.
+`--stage cut,optimize` runs the proof lints of the stages it names in one elaborated pass. `--cosmetic` adds the byte-only lints and `--layout` to each round of optimize, and `--strip-comments` first deletes the comments inside declarations. `--keep-unused` keeps the theorems that nothing uses, as for a library whose users are elsewhere. `LEANPERF_DEBUG=time` prints the milliseconds that each lint took on each file, and `LEANPERF_DEBUG=timeline` each command's heartbeats and whether a build proves it in a task of its own.
 
 `--root T,…` says which theorems the project is for. Cut then deletes every theorem that they do not need, directly or through other theorems, including the results of modules that nothing imports, which `--unused` alone keeps. Definitions, instances and other commands stay, since a tactic can use an instance or a `simp` set without naming it. A root names a theorem by its full name or a suffix of it, and one that names nothing stops the pass.
 

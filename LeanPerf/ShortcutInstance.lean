@@ -248,12 +248,12 @@ private def render (g : Group) (first : Propose.Record) (printing : Printing) :
 
 /-- Whether a shortcut's elaborated type or answer is the search's, up to universe names, or else
     definitionally equal to it: a printed numeral, for instance, elaborates through `OfNat`. -/
-private def same (env : Environment) (a b : Expr) : IO Bool := do
+private def same (env : Environment) (a b : Expr) (budget : Nat) : IO Bool := do
   let (a, b) := (normLevels a, normLevels b)
   if a.equal b then return true
   try
     let (r, _) ← ((Meta.isDefEq a b).run' {} {}).toIO
-      { fileName := "<shortcut>", fileMap := default, maxHeartbeats := 50000000 } { env }
+      { fileName := "<shortcut>", fileMap := default, maxHeartbeats := 1000 * budget } { env }
     return r
   catch _ => return false
 
@@ -269,6 +269,10 @@ private def prepare (g : Group) (first : Propose.Record) (before : Command.State
     return none
   -- Messages name the problem as Lean usually prints it, whichever printing elaborates.
   let display := (← render g first .compact).map (·.2.1)
+  -- A shortcut that takes longer to elaborate than the searches it replaces saves nothing. A
+  -- printing that does not elaborate can otherwise run to the module's own limit: on a Riemann
+  -- module, minutes for searches of 100 ms. Elaboration runs at about 30 heartbeats a millisecond.
+  let budget := max 2000 (60 * g.total.toUInt64.toNat)
   for printing in [Printing.compact, .typed, .analyzed, .explicit] do
     let some (sig, problem, answer) ← render g first printing
       | if debug then IO.eprintln s!"shortcut at command {g.first}: unable to print its type"
@@ -280,7 +284,7 @@ private def prepare (g : Group) (first : Propose.Record) (before : Command.State
       for modifier in if before.scopes.head!.isNoncomputable then [""] else ["", "noncomputable "] do
         let text := modifier ++ "instance" ++ name ++ sig ++ " := " ++ body ++ "\n\n"
         let h0 ← IO.getNumHeartbeats
-        match ← Propose.elabAll text first.ctx before with
+        match ← Propose.elabAll s!"set_option maxHeartbeats {budget} in\n{text}" first.ctx before with
         | .error errs =>
           if debug then
             IO.eprintln s!"shortcut {(problem.take 200).toString}: {(errs[0]?.getD "").take 400}"
@@ -291,10 +295,10 @@ private def prepare (g : Group) (first : Propose.Record) (before : Command.State
             if before.env.contains name || !isInstanceCore after.env name then continue
             let type := Propose.withoutMetadata info.type
             let some value := info.value? true | continue
-            if !(← same after.env type g.type) || value.hasSorry then
+            if !(← same after.env type g.type budget) || value.hasSorry then
               if debug then IO.eprintln s!"shortcut {(problem.take 200).toString}: printed type changed or contains sorry"
               continue
-            if body != "inferInstance" && !(← same after.env (Propose.withoutMetadata value) g.value) then
+            if body != "inferInstance" && !(← same after.env (Propose.withoutMetadata value) g.value budget) then
               if debug then IO.eprintln s!"shortcut {(problem.take 200).toString}: printed answer changed"
               continue
             found := true

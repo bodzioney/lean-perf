@@ -1183,6 +1183,11 @@ def buildCaching : IO Unit := withFixture fun r => do
   check (most > 0 && costs.all (2 * · ≥ most)) s!"each use should pay for its search: {costs}"
   -- The three proofs run beside each other, and one of them ends the build.
   hasOut o "in commands that run in order; it ends with the proof of `use"
+  -- `LEANPERF_DEBUG=time` says where the time went. A file analyzed before is answered from cache.
+  let timed := r / "Fixture" / "Timed.lean"
+  IO.FS.writeFile timed "theorem timedTrue : True := trivial\n"
+  let o ← run #["--count", timed.toString] r (env := #[("LEANPERF_PAIR_MODEL", some ""), ("LEANPERF_DEBUG", some "time")])
+  ok o; hasErr o ": elaboration "
 
 /-- A `Try this:` suggestion that Lean wrapped at its own width keeps parsing where it lands: after
     an inline `by`, its second line moves past the tactic block's column (issue #1). -/
