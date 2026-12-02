@@ -61,8 +61,10 @@ private def premisesOf (env : Environment) (scope : Command.Scope) (ctx : Comman
     return r
   catch _ => return #[]
 
-/-- Elaborate the commands of `text` from `before`. The final state, or what went wrong. -/
-def elabAll (text : String) (ctx : Command.Context) (before : Command.State) :
+/-- Elaborate the commands of `text` from `before`. The final state, or what went wrong. Each
+    command's raw heartbeats, and whether a build proves it apart (`provedAsync`), go to `timeline`. -/
+def elabAll (text : String) (ctx : Command.Context) (before : Command.State)
+    (timeline : Option (IO.Ref (Array (Bool × Nat))) := none) :
     IO (Except (Array String) Command.State) := do
   let ictx := Parser.mkInputContext text ctx.fileName
   let mut s := { before with messages := {}, infoState := { enabled := false } }
@@ -79,8 +81,11 @@ def elabAll (text : String) (ctx : Command.Context) (before : Command.State) :
     if Parser.isTerminalCommand cmd then break
     ps := ps'
     let c := { ctx with fileMap := ictx.fileMap, cmdPos := pos }
+    let h0 ← IO.getNumHeartbeats
     match ← ((Command.elabCommandTopLevel cmd).run c |>.run s).toIO' with
-    | .ok ((), s') => s := asBuilt cmd s s'
+    | .ok ((), s') =>
+      if let some t := timeline then t.modify (·.push (provedAsync cmd, (← IO.getNumHeartbeats) - h0))
+      s := asBuilt cmd s s'
     | .error e => return .error #[← e.toMessageData.toString]
   let errs ← (s.messages.toList.filter (·.severity == .error)).toArray.mapM fun m =>
     return s!"{m.pos.line}:{m.pos.column}: {← m.data.toString}"
@@ -96,9 +101,10 @@ partial def withoutMetadata (e : Expr) : Expr :=
     and the cost fits `budget`. Otherwise return the errors. -/
 def verifyCost (text : String) (ctx : Command.Context) (before after : Command.State)
     (keep : Array Name) (docs := false) (budget : Option Nat := none)
-    (added : Array (Name × Expr) := #[]) : IO (Except (Array String) Nat) := do
+    (added : Array (Name × Expr) := #[]) (timeline : Option (IO.Ref (Array (Bool × Nat))) := none) :
+    IO (Except (Array String) Nat) := do
   let h0 ← IO.getNumHeartbeats
-  let s ← match ← elabAll text ctx before with
+  let s ← match ← elabAll text ctx before timeline with
     | .ok s => pure s
     | .error errs => return .error errs
   let used := (← IO.getNumHeartbeats) - h0
@@ -191,11 +197,13 @@ def span (input : String) (records : Array Record) (a b : Nat) : Option Syntax.R
 /-- Ask `proposer` for a shorter text in place of the commands `records[a:b+1]`, which take
     `records[a].before` to `records[b].after`, keeping the statements of `keep`, at most twice as
     slowly as they elaborated plus `slack` raw heartbeats. The theorems in
-    `free` are used only there and may go. Returns the range replaced, the text and how many rounds
-    it took. `first?` is the proposer's answer to the first round, when it is already known. -/
+    `free` are used only there and may go. `fits` says whether a rewrite that costs that many raw
+    heartbeats keeps a build of the module as fast. Returns the range replaced, the text, how many
+    rounds it took and its cost. `first?` is the proposer's answer to the first round, when it is
+    already known. -/
 def rewrite? (input : String) (records : Array Record) (a b : Nat) (keep free : Array Name)
     (proposer : String) (rounds := 3) (minBytes := 160) (first? : Option (Array String) := none)
-    : IO (Option (Syntax.Range × String × Nat)) := do
+    (fits : Nat → Bool := fun _ => true) : IO (Option (Syntax.Range × String × Nat × Nat)) := do
   let some first := records[a]? | return none
   let some last := records[b]? | return none
   let some ⟨start, stop⟩ := span input records a b | return none
@@ -232,6 +240,9 @@ def rewrite? (input : String) (records : Array Record) (a b : Nat) (keep free : 
         if w ≤ 0 then
           failures := failures.push (Json.mkObj [("candidate", c), ("errors", toJson #[
             s!"it passes, but is neither faster nor shorter: {used / 1000} heartbeats against the original's {base / 1000}"])])
+        else if !fits used then
+          failures := failures.push (Json.mkObj [("candidate", c), ("errors", toJson #[
+            "it passes, but a build would take longer: a build proves theorems in parallel, and this puts more work in one proof than the module's slowest; keep slow helper lemmas apart"])])
         else if best.all (·.2.1 < w) then best := some (c, w, used)
       | .error errs => failures := failures.push (Json.mkObj [("candidate", c), ("errors", toJson errs)])
     if let some (c, _, used) := best then
@@ -241,7 +252,7 @@ def rewrite? (input : String) (records : Array Record) (a b : Nat) (keep free : 
         h.putStrLn (Json.mkObj [("file", first.ctx.fileName), ("before", text), ("after", c),
           ("keep", toJson (keep.map toString)), ("free", toJson (free.map toString)),
           ("rounds", toJson (round + 1)), ("heartbeats", toJson base), ("after_heartbeats", toJson used)]).compress
-      return some (⟨start, stop⟩, c, round + 1)
+      return some (⟨start, stop⟩, c, round + 1, used)
   return none
 
 /-- The first-round request for commands `a` to `b`, if they are long enough to send. -/

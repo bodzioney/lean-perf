@@ -315,7 +315,8 @@ private def sameScope (records : Array Propose.Record) (a b : Nat) : Bool := Id.
 
 /-- Try a group at its earliest site. Return one insertion only after checking the entire suffix. -/
 private def attempt (input : String) (records : Array Propose.Record) (groups : Array Group)
-    (baselines : IO.Ref (Std.HashMap Nat Nat)) (minSaving : Nat) (debug : Bool) : IO (Option Edit) := do
+    (baselines : IO.Ref (Std.HashMap Nat (Nat × Array (Bool × Nat)))) (minSaving : Nat) (debug : Bool) :
+    IO (Option Edit) := do
   let some a := groups.map (·.first) |>.min? | return none
   let some first := records[a]? | return none
   let some last := records.back? | return none
@@ -348,23 +349,34 @@ private def attempt (input : String) (records : Array Propose.Record) (groups : 
   let insertion := String.join (shortcuts.toList.map (·.text))
   let suffix := String.Pos.Raw.extract input pos input.rawEndPos
   -- The verifier elides info trees. Measure the original the same way when another lint needed them.
-  let base ← if first.before.infoState.enabled then do
+  let (base, baseline) ← if first.before.infoState.enabled then do
     if let some base := (← baselines.get)[a]? then pure base
     else
       let start ← IO.getNumHeartbeats
-      let .ok _ ← Propose.elabAll suffix first.ctx first.before | return none
-      let base := (← IO.getNumHeartbeats) - start
+      let timeline ← IO.mkRef #[]
+      let .ok _ ← Propose.elabAll suffix first.ctx first.before timeline | return none
+      let base := ((← IO.getNumHeartbeats) - start, ← timeline.get)
       baselines.modify (·.insert a base)
       pure base
-    else pure ((records.extract a records.size).foldl (· + ·.heartbeats) 0)
+    else
+      let rest := records.extract a records.size
+      pure (rest.foldl (· + ·.heartbeats) 0, rest.map fun r => (provedAsync r.cmd, r.heartbeats))
   let required := max ((← Steps.tolerance base) + 1) minSaving
   if base ≤ required then return none
+  let timeline ← IO.mkRef #[]
   match ← Propose.verifyCost (insertion ++ suffix) first.ctx first.before last.after keep
-      (budget := some (base - required)) (added := shortcuts.map fun s => (s.name, s.type)) with
+      (budget := some (base - required)) (added := shortcuts.map fun s => (s.name, s.type)) (timeline := timeline) with
   | .error errs =>
     if debug then IO.eprintln s!"shortcut group rejected: {errs.toList.take 2}"
     return none
   | .ok cost =>
+    -- A shortcut is elaborated before the theorems after it start, and saves time only in those
+    -- that search: it must not lengthen a build beyond noise either.
+    let earlier := (records.extract 0 a).map fun r => (provedAsync r.cmd, r.heartbeats)
+    let (was, now) := (buildSpan (earlier ++ baseline), buildSpan (earlier ++ (← timeline.get)))
+    if now > was + (← Steps.tolerance was) then
+      if debug then IO.eprintln s!"shortcut group rejected: a build would take {now / 1000} heartbeats, not {was / 1000}"
+      return none
     let saved := base - cost
     let names := ", ".intercalate (shortcuts.toList.map fun s => s!"`{s.problem}`")
     return some { rule := "shortcutInstance", range := ⟨pos, pos⟩, newText := insertion, saved

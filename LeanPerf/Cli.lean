@@ -54,6 +54,8 @@ structure Analysis where
   /-- The tactic steps, declarations and raw heartbeats of the file as it was read, when the pass
       counted them. -/
   steps : Option (Nat × Nat × Nat) := none
+  /-- The raw heartbeats on the longest path of a build of it (`buildSpan`), when counted. -/
+  span : Nat := 0
   /-- Its costliest commands: first line, line number, raw heartbeats, milliseconds. -/
   costly : Array (String × Nat × Nat × Nat) := #[]
 
@@ -215,7 +217,8 @@ def elaboratedAnalyzer (root : FilePath) (paths : Array FilePath) (general := tr
         | .ok s, .ok d => some (s, d, (r.getObjValAs? Nat "heartbeats").toOption.getD 0)
         | _, _ => none
       let costly := (r.getObjValAs? (Array (String × Nat × Nat × Nat)) "costly").toOption.getD #[]
-      return { findings, skipped := (r.getObjValAs? Nat "skippedCommands").toOption.getD 0, steps, costly }
+      return { findings, skipped := (r.getObjValAs? Nat "skippedCommands").toOption.getD 0, steps, costly
+               span := (r.getObjValAs? Nat "span").toOption.getD 0 }
     check := fun path text => do
       let r ← request [("path", toJson path.toString), ("text", toJson text), ("check", true)]
       IO.ofExcept (r.getObjValAs? (Array String) "errors")
@@ -631,6 +634,8 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
   let mut count := 0
   let mut skipped := 0
   let mut counted : Option (Nat × Nat × Nat) := none
+  -- Files build one after another.
+  let mut span := 0
   let mut costly : Array (String × String × Nat × Nat × Nat) := #[]
   let mut pending := #[]
   for path in paths do
@@ -645,6 +650,7 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
       if let some (s, d, h) := r.steps then
         let (s0, d0, h0) := counted.getD (0, 0, 0)
         counted := some (s0 + s, d0 + d, h0 + h)
+        span := span + r.span
       for f in r.findings do
         if let (some msg, some rg) := (f.message, f.range) then
           IO.eprintln s!"{lbl}:{rg.start.line + 1}:{rg.start.character + 1}: {f.rule}: {msg}"
@@ -674,7 +680,7 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
         try save path original new
         catch e => IO.eprintln s!"{← label path}: {e}"; failed := failed + 1
   if let some (s, d, h) := counted then
-    IO.eprintln s!"counted: {s} tactic steps, {d} declarations, {h / 1000} heartbeats before the edits"
+    IO.eprintln s!"counted: {s} tactic steps, {d} declarations, {h / 1000} heartbeats before the edits, {span / 1000} on a build's longest path"
   -- A profile: the declarations that take longest to elaborate, with the kernel's check.
   if args.top > 0 then
     let top := (costly.qsort (·.2.2.2.2 > ·.2.2.2.2)).extract 0 args.top
@@ -1000,16 +1006,16 @@ def golf (argv : List String) : IO UInt32 := do
       IO.eprintln s!"{" ".intercalate args.toList}: {(o.stderr.trimAscii.toString.splitOn "\n").getLastD ""}"
     return (n, o.exitCode != 0)
   -- Steps, declarations and heartbeats, from a pass that elaborates with no lint.
-  let counts : IO (Option (Nat × Nat × Nat)) := do
+  let counts : IO (Option (Nat × Nat × Nat × Nat)) := do
     let o ← IO.Process.output { cmd := (← IO.appPath).toString, args := #["--count"] ++ extra ++ paths }
     let some l := (o.stderr.splitOn "\n").find? (·.startsWith "counted: ") | return none
     match (l.drop 9).toString.splitOn " " with
-    | s :: _ :: _ :: d :: _ :: h :: _ =>
-      return do return (← s.toNat?, ← d.toNat?, ← h.toNat?)
+    | s :: _ :: _ :: d :: _ :: h :: _ :: _ :: _ :: _ :: p :: _ =>
+      return do return (← s.toNat?, ← d.toNat?, ← h.toNat?, ← p.toNat?)
     | _ => return none
-  let describe (c : Option (Nat × Nat × Nat)) (bytes : Nat) : String :=
+  let describe (c : Option (Nat × Nat × Nat × Nat)) (bytes : Nat) : String :=
     match c with
-    | some (s, d, h) => s!"{h} heartbeats, {s} tactic steps, {d} declarations, {bytes} bytes"
+    | some (s, d, h, p) => s!"{h} heartbeats ({p} on a build's longest path), {s} tactic steps, {d} declarations, {bytes} bytes"
     | none => s!"{bytes} bytes"
   let before ← counts
   let bytes0 ← size

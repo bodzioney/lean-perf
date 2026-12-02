@@ -1020,7 +1020,10 @@ def golfTacticPairs : IO Unit := withFixture fun r => do
 def foldedHelpers : IO Unit := withFixture fun r => do
   let path := r / "Fixture" / "Fold.lean"
   let shared := "theorem sharedFoldStep (a : Nat) : a + 0 = a := Nat.add_zero a\n"
-  IO.FS.writeFile path ("theorem foldStep (a : Nat) : a + 0 = a := Nat.add_zero a\n" ++
+  IO.FS.writeFile path ("class FoldChain (n : Nat) where\n  witness : True\n" ++
+    "instance : FoldChain 0 := ⟨True.intro⟩\n" ++
+    "instance {n : Nat} [FoldChain n] : FoldChain (Nat.succ n) := ⟨True.intro⟩\n" ++
+    "theorem foldStep (a : Nat) : a + 0 = a := Nat.add_zero a\n" ++
     "theorem foldUser (b : Nat) : b + 0 = b := by\n  rw [foldStep]\n" ++
     "structure FoldBox where\n  val : Nat\n" ++
     "theorem FoldBox.valNe (x : FoldBox) (h : 0 < x.val) : x.val ≠ 0 := Nat.pos_iff_ne_zero.1 h\n" ++
@@ -1035,7 +1038,11 @@ def foldedHelpers : IO Unit := withFixture fun r => do
     "theorem useIffFold (p : Prop) (h : p) : p := baseIffFold.mp h\n" ++
     "theorem notedStep (a : Nat) : 0 + a = a := by\n  -- the addition reduces\n  simp\n" ++
     "theorem notedUser (b : Nat) : 0 + b = b := notedStep b\n" ++
-    "theorem notedUser2 (b : Nat) : b = 0 + b := (notedUser b).symm\n")
+    "theorem notedUser2 (b : Nat) : b = 0 + b := (notedUser b).symm\n" ++
+    -- The slowest proof, which the folds above leave the slowest.
+    "set_option maxRecDepth 8192 in\nset_option synthInstance.maxSize 8192 in\n" ++
+    "set_option synthInstance.maxHeartbeats 0 in\n" ++
+    "theorem slowestFold : True := (inferInstance : FoldChain 2400).witness\n")
   let o ← run #["--compress", "--rules", "foldHelper", "--apply", path.toString] r
   ok o; hasErr o "foldHelper:"
   let t ← IO.FS.readFile path
@@ -1050,6 +1057,29 @@ def foldedHelpers : IO Unit := withFixture fun r => do
   for s in ["theorem foldStep", "theorem FoldBox.valNe", "theorem baseFold", "theorem baseIffFold",
       "theorem notedStep"] do
     check (!has t s) s!"{s} should be folded\n{t}"
+  ok (← sh "lake" #["env", "lean", path.toString] r)
+
+/-- A build proves theorems in parallel: two slow proofs stay apart, unless one only applies the
+    other. -/
+def foldParallel : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "FoldParallel.lean"
+  let setup := "set_option maxRecDepth 8192\nset_option synthInstance.maxHeartbeats 0\n" ++
+    "set_option synthInstance.maxSize 8192\n" ++
+    "class Chain (n : Nat) where\n  witness : True\n" ++
+    "instance : Chain 0 := ⟨True.intro⟩\n" ++
+    "instance {n : Nat} [Chain n] : Chain (Nat.succ n) := ⟨True.intro⟩\n" ++
+    "class Other (n : Nat) where\n  witness : True\n" ++
+    "instance : Other 0 := ⟨True.intro⟩\n" ++
+    "instance {n : Nat} [Other n] : Other (Nat.succ n) := ⟨True.intro⟩\n"
+  let slow := "theorem slowStep : True := (inferInstance : Chain 2400).witness\n" ++
+    "theorem slowUser : True ∧ True := ⟨slowStep, (inferInstance : Other 2400).witness⟩\n"
+  IO.FS.writeFile path (setup ++ slow ++
+    "theorem slowBase : True := (inferInstance : Chain 2400).witness\n" ++
+    "theorem slowWrap : True := slowBase\n")
+  let o ← run #["--compress", "--rules", "foldHelper", "--apply", path.toString] r
+  ok o
+  let t ← IO.FS.readFile path
+  check (t == setup ++ slow ++ "theorem slowWrap : True := (inferInstance : Chain 2400).witness\n") t
   ok (← sh "lake" #["env", "lean", path.toString] r)
 
 /-- A repeated expensive search gets a checked shortcut, and a cheap module gets no edit. -/
@@ -1649,7 +1679,7 @@ def tests : List (String × IO Unit) := [
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),
   ("no-op tactic steps", noOpSteps), ("duplicate local hypotheses", duplicateHaves),
-  ("redundant proof steps", redundantSteps), ("simp erasures", simpErasures), ("shorter blocks", shorterBlocks), ("shorter simp", shorterSimp), ("unneeded steps", unneededSteps), ("redundant ascriptions", redundantAscriptions), ("joined lines", joinedLines), ("stripped comments", strippedComments), ("golf rules", golfRules), ("golf obtain projection", golfObtainProjection), ("golf term compile", golfTermCompile), ("golf tactic pairs", golfTacticPairs), ("folded helpers", foldedHelpers), ("wrapped suggestions", wrappedSuggestions), ("contracted pairs", contractedPairs), ("contracted triples", contractedTriples), ("only named declarations", onlyNamed),
+  ("redundant proof steps", redundantSteps), ("simp erasures", simpErasures), ("shorter blocks", shorterBlocks), ("shorter simp", shorterSimp), ("unneeded steps", unneededSteps), ("redundant ascriptions", redundantAscriptions), ("joined lines", joinedLines), ("stripped comments", strippedComments), ("golf rules", golfRules), ("golf obtain projection", golfObtainProjection), ("golf term compile", golfTermCompile), ("golf tactic pairs", golfTacticPairs), ("folded helpers", foldedHelpers), ("fold keeps proofs parallel", foldParallel), ("wrapped suggestions", wrappedSuggestions), ("contracted pairs", contractedPairs), ("contracted triples", contractedTriples), ("only named declarations", onlyNamed),
   ("dictionary equivalence", dictionaryEquivalence), ("shortened names", shortenedNames), ("proposed rewrites", proposedRewrites), ("proposed groups", proposedGroups), ("lemma declarations", lemmaDeclarations),
   ("unused theorems", unusedTheorems), ("unused theorems for a root", rootedTheorems), ("unused theorems by namespace", unusedNamespaces), ("unused instance arguments", unusedInstances),
   ("type matching with dependent and unused arguments", matchingTypes), ("select named lints", lintSelection),

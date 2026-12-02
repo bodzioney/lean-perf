@@ -468,6 +468,8 @@ structure Result where
   decls : Nat := 0
   /-- The raw heartbeats its commands took to elaborate, with info trees when a lint reads them. -/
   heartbeats : Nat := 0
+  /-- The raw heartbeats on the longest path of a build of the module (`buildSpan`). -/
+  span : Nat := 0
   /-- Its most expensive commands: the first line, the line number, raw heartbeats and milliseconds of
       elaboration, which include the kernel's check. -/
   costly : Array (String × Nat × Nat × Nat) := #[]
@@ -493,6 +495,9 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
   let mut repeatedGoals : RepeatedGoal.Groups := {}
   let repeated := enabled "repeatedGoal"
   let mut records : Array Propose.Record := #[]
+  -- Each command's cost, and whether a build proves it in a task of its own.
+  let mut timeline : Array (Bool × Nat) := #[]
+  let debugTimeline ← debugging "timeline"
   let lints := Lints.catalog.filter (enabled ·.name)
   -- With `only`, the lints and proposers work on those declarations, named as written or by a
   -- suffix; the other commands are elaborated as context.
@@ -545,6 +550,10 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
       let spent := (← IO.getNumHeartbeats) - h0
       let ms := (← IO.monoMsNow) - t0
       res := { res with heartbeats := res.heartbeats + spent }
+      timeline := timeline.push (provedAsync cmd, spent)
+      if debugTimeline then
+        let line := (cmd.getPos?.map fun p => (ictx.fileMap.toPosition p).line).getD 0
+        IO.eprintln s!"timeline {if provedAsync cmd then "async" else "sync"} {spent} {line} {cmd.getKind}"
       -- The costliest commands of the module, for a profile.
       if !parseOnly && ms ≥ 50 then
         let some r := cmd.getRange? (canonicalOnly := true) | pure ()
@@ -594,10 +603,15 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           mine := kept.map (mine[·]!)
         res := { res with edits := res.edits ++ mine }
       s := { asBuilt cmd before after with infoState := { enabled := needInfo } }
+  res := { res with span := buildSpan timeline }
   if repeated then
     res := { res with repeatedGoals := ← RepeatedGoal.reports ictx.fileMap repeatedGoals }
   -- Helpers fold into their users once the whole module is elaborated. When a group fails, each
   -- of its helpers is tried alone, largest first; the next round can fold the rest.
+  -- What a build of the module takes, as the edits accepted so far leave it. Together they must
+  -- not lengthen it beyond noise, as a fold does when it puts a slow helper's proof after its user's.
+  let mut costs := records.map fun r => (provedAsync r.cmd, r.heartbeats)
+  let spanLimit := buildSpan costs + (← Steps.tolerance (buildSpan costs))
   if enabled "foldHelper" then
     let debug ← debugging "fold"
     for (a, b, keep, free) in Fold.groups records (Std.HashSet.ofArray external) do
@@ -616,6 +630,11 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           (Signature.asTheorem? r.cmd).bind fun t => Signature.theoremName? t[1] r.before r.after).any fs.contains
           | continue
         let keep' := keep ++ free.filter (!fs.contains ·)
+        let folded := ((List.range (b - a')).map (a' + ·)).filter fun k => (Fold.nameAt records k).any fs.contains
+        let costs' := moveCost costs folded b
+        if buildSpan costs' > spanLimit then
+          if debug then IO.eprintln s!"fold {fs.toList}: a build would take {buildSpan costs' / 1000} heartbeats, not {buildSpan costs / 1000}"
+          continue
         let t ← match Fold.fold input ictx.fileMap records a' b fs with
           | .ok t => pure t
           | .error why =>
@@ -628,6 +647,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         let _ := first
         match ← Propose.verify t first'.ctx first'.before last.after keep' (docs := true) (budget := some budget) with
         | none =>
+          costs := costs'
           res := { res with edits := res.edits.push {
             rule := "foldHelper", newText := t, range := rg
             gain := 1000 * fs.size
@@ -640,6 +660,11 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
     let debug ← debugging "fold"
     for (t, w, last, keep) in Fold.wrappers input records (Std.HashSet.ofArray external) do
       let (some first, some lastR) := (records[t]?, records[last]?) | continue
+      -- `t`'s proof replaces `w`'s, which only applied it, and starts when the build reaches `w`.
+      let costs' := (costs.set! t (true, 0)).modify w fun (x, h) => (x, max h ((costs[t]?.map (·.2)).getD 0))
+      if buildSpan costs' > spanLimit then
+        if debug then IO.eprintln s!"merge wrapper {t} {w}: a build would take {buildSpan costs' / 1000} heartbeats, not {buildSpan costs / 1000}"
+        continue
       let txt ← match Fold.mergeWrapper input records t w last with
         | .ok x => pure x
         | .error why =>
@@ -650,6 +675,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
       let budget := span + (← Steps.tolerance span)
       match ← Propose.verify txt first.ctx first.before lastR.after keep (docs := true) (budget := some budget) with
       | none =>
+        costs := costs'
         res := { res with edits := res.edits.push {
           rule := "foldHelper", newText := txt, range := rg
           gain := 1000
@@ -674,7 +700,10 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
         firsts := firsts.push (← t.mapM fun t => IO.ofExcept t.get)
     for ((a, b, keep, free), first?) in groups.zip firsts do
       if first?.isNone then continue
-      if let some (rg, t, n) ← Propose.rewrite? input records a b keep free p (first? := first?) then
+      let cs := costs
+      let fits (used : Nat) : Bool := buildSpan (rewriteCost cs a b used) ≤ spanLimit
+      if let some (rg, t, n, used) ← Propose.rewrite? input records a b keep free p (first? := first?) (fits := fits) then
+        costs := rewriteCost costs a b used
         let dropped := if free.isEmpty then "" else s!", with {free.size} helper lemma{if free.size == 1 then "" else "s"} it may fold in"
         res := { res with edits := res.edits.push {
           rule := "rewrite", newText := t, range := rg

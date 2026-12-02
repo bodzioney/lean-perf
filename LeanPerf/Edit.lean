@@ -18,10 +18,11 @@ def debugging (topic : String) : IO Bool := do
   return ((← IO.getEnv "LEANPERF_DEBUG").getD "").splitOn "," |>.contains topic
 
 /-- Whether a build elaborates the command's proof in a task of its own: a single `theorem`, or
-    Mathlib's `lemma`, which expands to one. -/
-def provedAsync (cmd : Syntax) : Bool :=
+    Mathlib's `lemma`, which expands to one, also after `open … in` or `set_option … in`. -/
+partial def provedAsync (cmd : Syntax) : Bool :=
   cmd.isOfKind `lemma ||
-    (cmd.isOfKind ``Parser.Command.declaration && cmd[1].isOfKind ``Parser.Command.theorem)
+    (cmd.isOfKind ``Parser.Command.declaration && cmd[1].isOfKind ``Parser.Command.theorem) ||
+    (cmd.isOfKind ``Parser.Command.in && provedAsync cmd[2])
 
 /-- The state after a command as a build of the module leaves it. LeanPerf elaborates commands in
     line, where the instances that a theorem's proof finds stay cached for the later commands; a
@@ -31,6 +32,48 @@ def provedAsync (cmd : Syntax) : Bool :=
 def asBuilt (cmd : Syntax) (before after : Command.State) : Command.State :=
   if provedAsync cmd then { after with env := after.env.setSynthCache before.env.synthCache }
   else after
+
+/-- The threads a build proves theorems on. Lean's pool has one per core; a fixed number keeps
+    LeanPerf's choices the same on every machine. -/
+def buildWorkers : Nat := 8
+
+/-- How long a build of a module takes, from what each command costs and whether its proof runs in
+    a task of its own (`provedAsync`). The build elaborates commands in order, and hands each
+    theorem's proof, when it reaches it, to the first of `workers` threads that is free; the module
+    is done when its last command and every proof are. Moving one theorem's proof into another can
+    then lengthen the build without adding work. On the ten costliest Riemann modules, the ratio of
+    this span before and after `--golf` follows the build's wall time (within 0.11). -/
+def buildSpan (costs : Array (Bool × Nat)) (workers := buildWorkers) : Nat := Id.run do
+  let mut clock := 0
+  let mut free : Array Nat := Array.replicate (max workers 1) 0
+  let mut done := 0
+  for (async, h) in costs do
+    if async then
+      let mut i := 0
+      for j in [1:free.size] do
+        if free[j]! < free[i]! then i := j
+      let stop := max clock free[i]! + h
+      free := free.set! i stop
+      done := max done stop
+    else clock := clock + h
+  return max clock done
+
+/-- `costs` once the proofs of commands `moved` are part of command `into`'s, and the commands in
+    `moved` are gone. -/
+def moveCost (costs : Array (Bool × Nat)) (moved : List Nat) (into : Nat) : Array (Bool × Nat) :=
+  let extra := moved.foldl (fun n k => n + (costs[k]?.map (·.2)).getD 0) 0
+  (moved.foldl (fun c k => c.set! k (true, 0)) costs).modify into fun (a, h) => (a, h + extra)
+
+/-- `costs` once commands `a` to `b` are rewritten into text that costs `used`: the commands among
+    them that are not theorems keep their cost, and the rest is the proof of command `b`. -/
+def rewriteCost (costs : Array (Bool × Nat)) (a b used : Nat) : Array (Bool × Nat) := Id.run do
+  let mut c := costs
+  let mut sync := 0
+  for k in [a:b] do
+    match c[k]? with
+    | some (false, h) => sync := sync + h
+    | _ => c := c.set! k (true, 0)
+  return c.modify b fun (x, _) => (x, used - sync)
 
 /-- A replacement of source text that a lint proposes. -/
 structure Edit where

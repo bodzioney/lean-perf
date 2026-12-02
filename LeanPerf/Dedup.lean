@@ -753,6 +753,7 @@ structure Report where
   steps : Option Nat := none
   decls : Option Nat := none
   heartbeats : Option Nat := none
+  span : Option Nat := none
   costly : Array (String × Nat × Nat × Nat) := #[]
   deriving ToJson, FromJson
 
@@ -928,7 +929,7 @@ private def worker (context : IO.Ref (Option Context)) (dir : FilePath) (query :
         edit := none }
     IO.FS.writeFile (dir / "result.json")
       (toJson ({ findings, elabErrors := r.errors.size, steps := some r.steps, decls := some r.decls,
-                 heartbeats := some r.heartbeats, costly := r.costly } : Report)).compress
+                 heartbeats := some r.heartbeats, span := some r.span, costly := r.costly } : Report)).compress
     for e in r.errors do IO.eprintln s!"{job.source}: {e}"
     return
   let (env, res) ← elabSource base job.mod job.source.toString input opts (full := checking)
