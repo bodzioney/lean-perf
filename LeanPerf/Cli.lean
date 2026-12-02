@@ -1032,15 +1032,19 @@ def golf (argv : List String) : IO UInt32 := do
     | none => s!"{bytes} bytes"
   let before ← counts
   let bytes0 ← size
-  IO.println s!"start: {describe before bytes0}"
+  -- Progress lines go out as they happen, also when standard output is a pipe.
+  let say (line : String) : IO Unit := do
+    IO.println line
+    (← IO.getStdout).flush
+  say s!"start: {describe before bytes0}"
   if strip then
     let (n, f) ← pass #["--layout", "--rules", "stripComments,joinLines", "--apply", "--check"]
     failed := failed || f
-    IO.println s!"comments: {n} edits, {← size} bytes"
+    say s!"comments: {n} edits, {← size} bytes"
   -- Cut: duplicates once, then what nothing needs, until nothing changes.
   let (d, f) ← pass #["--dedup", "--check", "--apply"]
   failed := failed || f
-  IO.println s!"cut: {d} duplicates, {← size} bytes"
+  say s!"cut: {d} duplicates, {← size} bytes"
   let mut cuts := 0
   for _ in [:rounds] do
     let (u, f) ← if unused then pass #["--unused", "--check", "--apply"] else pure (0, false)
@@ -1048,7 +1052,7 @@ def golf (argv : List String) : IO UInt32 := do
     let (c, f) ← pass #["--stage", "cut", "--apply"]
     failed := failed || f
     cuts := cuts + 1
-    IO.println s!"cut round {cuts}: {u} unused theorems, {c} cuts in proofs, {← size} bytes"
+    say s!"cut round {cuts}: {u} unused theorems, {c} cuts in proofs, {← size} bytes"
     if u + c == 0 then break
   -- Optimize, each round followed by cut again, until a round changes nothing.
   if optimize then
@@ -1057,7 +1061,7 @@ def golf (argv : List String) : IO UInt32 := do
       failed := failed || f
       let (l, f) ← if cosmetic then pass #["--layout", "--apply", "--check"] else pure (0, false)
       failed := failed || f
-      IO.println s!"optimize round {i}: {o} rewrites, {l} layout edits, {← size} bytes"
+      say s!"optimize round {i}: {o} rewrites, {l} layout edits, {← size} bytes"
       if o + l == 0 then break
       for _ in [:rounds] do
         let (u, f) ← if unused then pass #["--unused", "--check", "--apply"] else pure (0, false)
@@ -1065,9 +1069,9 @@ def golf (argv : List String) : IO UInt32 := do
         let (c, f) ← pass #["--stage", "cut", "--apply"]
         failed := failed || f
         cuts := cuts + 1
-        IO.println s!"cut round {cuts}: {u} unused theorems, {c} cuts in proofs, {← size} bytes"
+        say s!"cut round {cuts}: {u} unused theorems, {c} cuts in proofs, {← size} bytes"
         if u + c == 0 then break
-  IO.println s!"end: {describe (← counts) (← size)} (from {describe before bytes0})"
+  say s!"end: {describe (← counts) (← size)} (from {describe before bytes0})"
   return if failed then 1 else 0
 
 unsafe def run (argv : List String) : IO UInt32 := do
