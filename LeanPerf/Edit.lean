@@ -42,21 +42,31 @@ def buildWorkers : Nat := 8
     theorem's proof, when it reaches it, to the first of `workers` threads that is free; the module
     is done when its last command and every proof are. Moving one theorem's proof into another can
     then lengthen the build without adding work. On the ten costliest Riemann modules, the ratio of
-    this span before and after `--golf` follows the build's wall time (within 0.11). -/
-def buildSpan (costs : Array (Bool × Nat)) (workers := buildWorkers) : Nat := Id.run do
+    this span before and after `--golf` follows the build's wall time (within 0.11).
+
+    The span, the heartbeats of the commands that run in order, and the command whose proof ends
+    the build, when one does rather than the commands in order. -/
+def buildProfile (costs : Array (Bool × Nat)) (workers := buildWorkers) : Nat × Nat × Option Nat := Id.run do
   let mut clock := 0
   let mut free : Array Nat := Array.replicate (max workers 1) 0
   let mut done := 0
-  for (async, h) in costs do
+  let mut last := none
+  for (async, h) in costs, k in [:costs.size] do
     if async then
       let mut i := 0
       for j in [1:free.size] do
         if free[j]! < free[i]! then i := j
       let stop := max clock free[i]! + h
       free := free.set! i stop
-      done := max done stop
+      if stop > done then
+        done := stop
+        last := some k
     else clock := clock + h
-  return max clock done
+  return if done > clock then (done, clock, last) else (clock, clock, none)
+
+/-- The span of `buildProfile`. -/
+def buildSpan (costs : Array (Bool × Nat)) (workers := buildWorkers) : Nat :=
+  (buildProfile costs workers).1
 
 /-- `costs` once the proofs of commands `moved` are part of command `into`'s, and the commands in
     `moved` are gone. -/

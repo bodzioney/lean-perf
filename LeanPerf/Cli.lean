@@ -54,8 +54,11 @@ structure Analysis where
   /-- The tactic steps, declarations and raw heartbeats of the file as it was read, when the pass
       counted them. -/
   steps : Option (Nat × Nat × Nat) := none
-  /-- The raw heartbeats on the longest path of a build of it (`buildSpan`), when counted. -/
+  /-- The raw heartbeats on the longest path of a build of it (`buildSpan`), when counted, those of
+      the commands a build runs in order, and the declaration whose proof ends the build. -/
   span : Nat := 0
+  mainThread : Nat := 0
+  bound : Option (String × Nat) := none
   /-- Its costliest commands: first line, line number, raw heartbeats, milliseconds. -/
   costly : Array (String × Nat × Nat × Nat) := #[]
 
@@ -218,7 +221,9 @@ def elaboratedAnalyzer (root : FilePath) (paths : Array FilePath) (general := tr
         | _, _ => none
       let costly := (r.getObjValAs? (Array (String × Nat × Nat × Nat)) "costly").toOption.getD #[]
       return { findings, skipped := (r.getObjValAs? Nat "skippedCommands").toOption.getD 0, steps, costly
-               span := (r.getObjValAs? Nat "span").toOption.getD 0 }
+               span := (r.getObjValAs? Nat "span").toOption.getD 0
+               mainThread := (r.getObjValAs? Nat "mainThread").toOption.getD 0
+               bound := (r.getObjValAs? (String × Nat) "bound").toOption }
     check := fun path text => do
       let r ← request [("path", toJson path.toString), ("text", toJson text), ("check", true)]
       IO.ofExcept (r.getObjValAs? (Array String) "errors")
@@ -637,6 +642,8 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
   -- Files build one after another.
   let mut span := 0
   let mut costly : Array (String × String × Nat × Nat × Nat) := #[]
+  -- What ends a build of each file: its main thread, or one proof.
+  let mut bounds : Array String := #[]
   let mut pending := #[]
   for path in paths do
     let lbl ← label path
@@ -651,6 +658,11 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
         let (s0, d0, h0) := counted.getD (0, 0, 0)
         counted := some (s0 + s, d0 + d, h0 + h)
         span := span + r.span
+        let what := match r.bound with
+          | some (n, l) => s!"the proof of `{n}` (line {l})"
+          | none => "the commands that run in order"
+        bounds := bounds.push s!"{lbl}: a build's longest path is {r.span / 1000} heartbeats, \
+          {r.mainThread / 1000} of them in commands that run in order; it ends with {what}"
       for f in r.findings do
         if let (some msg, some rg) := (f.message, f.range) then
           IO.eprintln s!"{lbl}:{rg.start.line + 1}:{rg.start.character + 1}: {f.rule}: {msg}"
@@ -684,6 +696,7 @@ def runBatch (paths : Array FilePath) (args : Args) (an : Analyzer)
   -- A profile: the declarations that take longest to elaborate, with the kernel's check.
   if args.top > 0 then
     let top := (costly.qsort (·.2.2.2.2 > ·.2.2.2.2)).extract 0 args.top
+    for b in bounds do IO.println b
     IO.println s!"{"ms".pushn ' ' 6}{"heartbeats".pushn ' ' 2}declaration"
     for (f, t, l, h, ms) in top do
       IO.println s!"{(toString ms).pushn ' ' (8 - min 8 (toString ms).length)}{(toString (h / 1000)).pushn ' ' (12 - min 12 (toString (h / 1000)).length)}{f}:{l}: {t}"

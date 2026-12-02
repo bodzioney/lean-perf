@@ -1181,6 +1181,8 @@ def buildCaching : IO Unit := withFixture fun r => do
   check (costs.length == 3) (o.out ++ o.err)
   let most := costs.foldl max 0
   check (most > 0 && costs.all (2 * · ≥ most)) s!"each use should pay for its search: {costs}"
+  -- The three proofs run beside each other, and one of them ends the build.
+  hasOut o "in commands that run in order; it ends with the proof of `use"
 
 /-- A `Try this:` suggestion that Lean wrapped at its own width keeps parsing where it lands: after
     an inline `by`, its second line moves past the tactic block's column (issue #1). -/

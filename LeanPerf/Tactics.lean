@@ -470,6 +470,10 @@ structure Result where
   heartbeats : Nat := 0
   /-- The raw heartbeats on the longest path of a build of the module (`buildSpan`). -/
   span : Nat := 0
+  /-- Of those, the heartbeats of the commands that a build runs in order. -/
+  mainThread : Nat := 0
+  /-- The declaration whose proof ends a build, with its line, when one does. -/
+  bound : Option (String × Nat) := none
   /-- Its most expensive commands: the first line, the line number, raw heartbeats and milliseconds of
       elaboration, which include the kernel's check. -/
   costly : Array (String × Nat × Nat × Nat) := #[]
@@ -497,6 +501,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
   let mut records : Array Propose.Record := #[]
   -- Each command's cost, and whether a build proves it in a task of its own.
   let mut timeline : Array (Bool × Nat) := #[]
+  let mut timelineLabels : Array (String × Nat) := #[]
   let debugTimeline ← debugging "timeline"
   let lints := Lints.catalog.filter (enabled ·.name)
   -- With `only`, the lints and proposers work on those declarations, named as written or by a
@@ -551,8 +556,12 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
       let ms := (← IO.monoMsNow) - t0
       res := { res with heartbeats := res.heartbeats + spent }
       timeline := timeline.push (provedAsync cmd, spent)
+      let line := (cmd.getPos?.map fun p => (ictx.fileMap.toPosition p).line).getD 0
+      let name := match cmd.find? (·.isOfKind ``Parser.Command.declId) with
+        | some d => d[0].getId.toString
+        | none => cmd.getKind.toString
+      timelineLabels := timelineLabels.push (name, line)
       if debugTimeline then
-        let line := (cmd.getPos?.map fun p => (ictx.fileMap.toPosition p).line).getD 0
         IO.eprintln s!"timeline {if provedAsync cmd then "async" else "sync"} {spent} {line} {cmd.getKind}"
       -- The costliest commands of the module, for a profile.
       if !parseOnly && ms ≥ 50 then
@@ -603,7 +612,8 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           mine := kept.map (mine[·]!)
         res := { res with edits := res.edits ++ mine }
       s := { asBuilt cmd before after with infoState := { enabled := needInfo } }
-  res := { res with span := buildSpan timeline }
+  let (span, mainThread, last) := buildProfile timeline
+  res := { res with span, mainThread, bound := last.bind (timelineLabels[·]?) }
   if repeated then
     res := { res with repeatedGoals := ← RepeatedGoal.reports ictx.fileMap repeatedGoals }
   -- Helpers fold into their users once the whole module is elaborated. When a group fails, each
