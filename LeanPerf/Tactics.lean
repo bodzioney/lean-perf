@@ -593,7 +593,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           let kept ← Combine.check input ictx.fileMap cmd pctx ctx before after (shorter := shorter) (trials := 15) mine
           mine := kept.map (mine[·]!)
         res := { res with edits := res.edits ++ mine }
-      s := { after with infoState := { enabled := needInfo } }
+      s := { asBuilt cmd before after with infoState := { enabled := needInfo } }
   if repeated then
     res := { res with repeatedGoals := ← RepeatedGoal.reports ictx.fileMap repeatedGoals }
   -- Helpers fold into their users once the whole module is elaborated. When a group fails, each

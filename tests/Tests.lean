@@ -1093,12 +1093,48 @@ def shortcutInstances : IO Unit := withFixture fun r => do
   let expected := "instance {α : Type} [seed : Seed α] : Chain α 1600 := inferInstance\n\n"
   check (result == localSetup ++ expected ++ localUses) result
   ok (← sh "lake" #["env", "lean", path.toString] r)
+  -- `Chain Box 1600` does not say which `Box`: only the explicit printing elaborates.
+  let boxed := options ++
+    "namespace Boxed\nclass Chain (α : Type) (n : Nat) where\n  witness : True\n" ++
+    "instance {α : Type} : Chain α 0 := ⟨True.intro⟩\n" ++
+    "instance {α : Type} {n : Nat} [Chain α n] : Chain α (Nat.succ n) := ⟨True.intro⟩\n" ++
+    "def Box {k : Nat} : Type := Fin k\n\n"
+  let boxedUses := String.join ((List.range 3).map fun i =>
+    s!"theorem use{i} : True := (inferInstance : Chain (@Box 5) 1600).witness\n") ++ "end Boxed\n"
+  IO.FS.writeFile path (boxed ++ boxedUses)
+  let o ← run flags r
+  ok o
+  hasErr o "`Chain Box 1600`, saving "
+  let result ← IO.FS.readFile path
+  check (has result "instance : Chain (Box (k := 5)) 1600 := inferInstance\n") result
+  check (result.endsWith boxedUses) result
+  ok (← sh "lake" #["env", "lean", path.toString] r)
   let cheap := "theorem cheap : True := trivial\n"
   IO.FS.writeFile path cheap
   let o ← run flags r
   ok o
   hasErr o "0 edits"
   check ((← IO.FS.readFile path) == cheap) o.err
+
+/-- A build elaborates each theorem's proof in a task of its own, where an instance found in an
+    earlier proof is searched for again. LeanPerf measures each theorem as the build pays it. -/
+def buildCaching : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "Cached.lean"
+  IO.FS.writeFile path ("set_option maxRecDepth 8192\nset_option synthInstance.maxHeartbeats 0\n" ++
+    "set_option synthInstance.maxSize 8192\nclass Chain (n : Nat) where\n  witness : True\n" ++
+    "instance : Chain 0 := ⟨True.intro⟩\n" ++
+    "instance {n : Nat} [Chain n] : Chain (Nat.succ n) := ⟨True.intro⟩\n" ++
+    String.join ((List.range 3).map fun i =>
+      s!"theorem use{i} : True := (inferInstance : Chain 2400).witness\n"))
+  let o ← run #["--count", "--top", "3", path.toString] r
+  ok o
+  -- The table's rows: milliseconds, heartbeats, declaration.
+  let costs := (o.out ++ o.err).splitOn "\n" |>.filterMap fun l =>
+    if has l ": use" then ((l.splitOn " ").filter (· ≠ "") |>.flatMap (·.splitOn "\t"))[1]?.bind (·.toNat?)
+    else none
+  check (costs.length == 3) (o.out ++ o.err)
+  let most := costs.foldl max 0
+  check (most > 0 && costs.all (2 * · ≥ most)) s!"each use should pay for its search: {costs}"
 
 /-- A `Try this:` suggestion that Lean wrapped at its own width keeps parsing where it lands: after
     an inline `by`, its second line moves past the tactic block's column (issue #1). -/
@@ -1592,7 +1628,7 @@ def tests : List (String × IO Unit) := [
   ("unneeded seals", unneededSeals), ("tactic cache and dependency skeletons", tacticCache),
   ("parallel tactic replay", parallelReplays), ("arithmetic premise selection", arithmeticPremises),
   ("explicit arithmetic premises", explicitArithmeticPremises),
-  ("proof compression", proofCompression), ("repeated goals", repeatedGoals), ("shortcut instances", shortcutInstances),
+  ("proof compression", proofCompression), ("repeated goals", repeatedGoals), ("shortcut instances", shortcutInstances), ("build caching", buildCaching),
   ("maximum nonoverlapping savings", overlappingSavings), ("signature compression", signatureCompression),
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),

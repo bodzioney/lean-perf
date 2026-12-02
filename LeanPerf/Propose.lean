@@ -80,7 +80,7 @@ def elabAll (text : String) (ctx : Command.Context) (before : Command.State) :
     ps := ps'
     let c := { ctx with fileMap := ictx.fileMap, cmdPos := pos }
     match ← ((Command.elabCommandTopLevel cmd).run c |>.run s).toIO' with
-    | .ok ((), s') => s := s'
+    | .ok ((), s') => s := asBuilt cmd s s'
     | .error e => return .error #[← e.toMessageData.toString]
   let errs ← (s.messages.toList.filter (·.severity == .error)).toArray.mapM fun m =>
     return s!"{m.pos.line}:{m.pos.column}: {← m.data.toString}"

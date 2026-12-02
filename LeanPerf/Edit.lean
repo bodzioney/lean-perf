@@ -17,6 +17,21 @@ namespace LeanPerf
 def debugging (topic : String) : IO Bool := do
   return ((← IO.getEnv "LEANPERF_DEBUG").getD "").splitOn "," |>.contains topic
 
+/-- Whether a build elaborates the command's proof in a task of its own: a single `theorem`, or
+    Mathlib's `lemma`, which expands to one. -/
+def provedAsync (cmd : Syntax) : Bool :=
+  cmd.isOfKind `lemma ||
+    (cmd.isOfKind ``Parser.Command.declaration && cmd[1].isOfKind ``Parser.Command.theorem)
+
+/-- The state after a command as a build of the module leaves it. LeanPerf elaborates commands in
+    line, where the instances that a theorem's proof finds stay cached for the later commands; a
+    build elaborates the proof in a task of its own and later commands search again. Measure as the
+    build does: after a theorem, keep the persistent instance cache from before it. The cache of the
+    statement's own searches goes too, which overcounts the rare repeated one. -/
+def asBuilt (cmd : Syntax) (before after : Command.State) : Command.State :=
+  if provedAsync cmd then { after with env := after.env.setSynthCache before.env.synthCache }
+  else after
+
 /-- A replacement of source text that a lint proposes. -/
 structure Edit where
   rule : String

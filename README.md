@@ -232,7 +232,18 @@ Most of what separates the readable and compact editions of the Riemann developm
 `instance ... := inferInstance` for problems totaling at least 100 ms across multiple commands
 or taking at least 200 ms in one search. LeanPerf checks that the printed instance type round-trips
 and that the suffix from the insertion to the end of the module keeps its theorem statements and
-saves more elaboration heartbeats than the usual tolerance.
+saves more elaboration heartbeats than the usual tolerance. A type is printed as Lean usually
+prints it, then with binder types and coercions, then with the annotations that Lean's analysis
+adds (`Box (k := 5)`), and last with every argument, until one elaborates to the type of the
+problem or one definitionally equal to it. An argument that the statement does not determine, such
+as the shape in a Riemann `SFinite (Measure.pi fun x ↦ Shape.besselHaar)`, needs the later ones.
+
+A build elaborates each theorem's proof in a task of its own. An instance that one proof found is
+cached for the later commands when LeanPerf elaborates the module in line, but not in a build,
+where every proof searches again. So after a `theorem` or `lemma`, LeanPerf keeps the instance
+cache from before it, and its heartbeats are those that a build spends. In a file that searches
+three times for one instance, a build spent 352 ms on typeclass inference and an in-line
+elaboration 82 ms.
 
 ### The pipeline: cut, then optimize
 

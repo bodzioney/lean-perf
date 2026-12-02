@@ -198,7 +198,7 @@ private structure Shortcut where
   problem : String
 
 private inductive Printing where
-  | compact | typed | explicit
+  | compact | typed | analyzed | explicit
 
 /-- Print the closed type as an instance signature in the insertion scope. -/
 private def render (type : Expr) (first : Propose.Record) (printing : Printing) :
@@ -219,7 +219,12 @@ private def render (type : Expr) (first : Propose.Record) (printing : Printing) 
   let opts := match printing with
     | .compact => opts
     | .typed => opts.setBool `pp.funBinderTypes true |>.setBool `pp.coercions.types true
-    | .explicit => opts.setBool `pp.fullNames true |>.setBool `pp.explicit true
+    -- Lean's analysis adds the annotations that a term needs to elaborate back to itself.
+    | .analyzed => opts.setBool `pp.analyze true |>.setBool `pp.proofs true
+    -- Every argument, proofs and universes included, without field notation: `⋯` and an implicit
+    -- argument that the statement does not determine both fail to elaborate.
+    | .explicit => opts.setBool `pp.fullNames true |>.setBool `pp.explicit true |>.setBool `pp.proofs true
+        |>.setBool `pp.universes true |>.setBool `pp.fieldNotation false
   try
     return some (← action.run'.toIO
       { fileName := first.ctx.fileName, fileMap := first.ctx.fileMap, options := opts,
@@ -227,13 +232,26 @@ private def render (type : Expr) (first : Propose.Record) (printing : Printing) 
       { env := first.before.env }).1
   catch _ => return none
 
+/-- Whether the shortcut's elaborated type is the problem's, up to universe names, or else
+    definitionally equal to it: a printed numeral, for instance, elaborates through `OfNat`. -/
+private def sameType (env : Environment) (a b : Expr) : IO Bool := do
+  let (a, b) := (normLevels a, normLevels b)
+  if a.equal b then return true
+  try
+    let (r, _) ← ((Meta.isDefEq a b).run' {} {}).toIO
+      { fileName := "<shortcut>", fileMap := default, maxHeartbeats := 50000000 } { env }
+    return r
+  catch _ => return false
+
 /-- Elaborate the shortcut before accepting its printed type. -/
 private def prepare (g : Group) (first : Propose.Record) (before : Command.State)
     (debug : Bool) (name := "") : IO (Option (Shortcut × Command.State)) := do
   unless g.type.getUsedConstants.all before.env.contains do
     if debug then IO.eprintln s!"shortcut at command {g.first}: type refers to unavailable declarations"
     return none
-  for printing in [Printing.compact, .typed, .explicit] do
+  -- Messages name the problem as Lean usually prints it, whichever printing elaborates.
+  let display := (← render g.type first .compact).map (·.2)
+  for printing in [Printing.compact, .typed, .analyzed, .explicit] do
     let some (sig, problem) ← render g.type first printing
       | if debug then IO.eprintln s!"shortcut at command {g.first}: unable to print its type"
         continue
@@ -247,10 +265,10 @@ private def prepare (g : Group) (first : Propose.Record) (before : Command.State
         for (name, info) in after.env.constants.map₂.toList do
           if before.env.contains name || !isInstanceCore after.env name then continue
           let type := Propose.withoutMetadata info.type
-          if !(normLevels type).equal (normLevels g.type) || !(info.value? true).any (!·.hasSorry) then
+          if !(← sameType after.env type g.type) || !(info.value? true).any (!·.hasSorry) then
             if debug then IO.eprintln s!"shortcut {(problem.take 200).toString}: printed type changed or contains sorry"
             continue
-          return some ({ name, type, text, problem }, after)
+          return some ({ name, type, text, problem := display.getD problem }, after)
         if debug then IO.eprintln s!"shortcut {(problem.take 200).toString}: no instance with the expected type"
   return none
 
@@ -330,7 +348,10 @@ def edit (input : String) (records : Array Propose.Record) (groups : Groups) (mi
   let candidates := candidates.qsort fun a b =>
     a.total - a.peak > b.total - b.peak ||
       (a.total - a.peak == b.total - b.peak && a.first < b.first)
-  if debug then IO.eprintln s!"shortcut: {groups.size} measured problems, {candidates.size} candidates"
+  if debug then
+    IO.eprintln s!"shortcut: {groups.size} measured problems, {candidates.size} candidates"
+    for g in groups.valuesArray do
+      IO.eprintln s!"shortcut problem at command {g.first}: {g.sites.size} sites, {g.total.toUInt64} ms in all, {g.peak.toUInt64} ms at most"
   if candidates.isEmpty then return none
   let baselines ← IO.mkRef {}
   if let some e ← attempt input records candidates baselines minSaving debug then return some e
