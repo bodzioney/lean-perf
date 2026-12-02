@@ -230,8 +230,10 @@ Most of what separates the readable and compact editions of the Riemann developm
 
 ### Shortcut instances
 
-`shortcutInstance` profiles successful typeclass searches of at least 5 ms, and tries a shortcut
-instance for each problem whose searches total at least 50 ms. The shortcut spells out the answer
+`shortcutInstance` profiles successful typeclass searches of at least 150,000 raw heartbeats (about
+5 ms), and tries a shortcut instance for each problem whose searches total ten times that. The
+profile counts heartbeats rather than milliseconds, so the candidates do not depend on what else the
+machine is doing. The shortcut spells out the answer
 that the search found, with every argument, so that a build does not search even once: a search
 that fails through other instances before it succeeds can take far longer than its answer. An answer
 longer than 2,000 characters, or one that does not elaborate to the same term, gives way to
@@ -242,8 +244,8 @@ prints it, then with binder types and coercions, then with the annotations that 
 adds (`Box (k := 5)`), and last with every argument, until one elaborates to the type of the
 problem or one definitionally equal to it. An argument that the statement does not determine, such
 as the shape in a Riemann `SFinite (Measure.pi fun x ↦ Shape.besselHaar)`, needs the later ones.
-Each printing may take at most twice the heartbeats of the searches it replaces, about 30
-heartbeats for each millisecond of search: one that costs more saves nothing. Without that bound, a
+Each printing may take at most twice the heartbeats of the searches it replaces: one that costs
+more saves nothing. Without that bound, a
 printing that does not elaborate ran to the module's own limit, and the pass took 10 minutes on the
 Riemann module `FilteredLimits`, for searches of under 100 ms; it now takes 30 seconds.
 

@@ -39,7 +39,8 @@ private structure Search where
   type : Expr
   value : Expr
   ctx : PPContext
-  ms : Float
+  /-- Raw heartbeats. -/
+  cost : Float
 
 /-- Read the untimed result trace attached to a synthesis search. -/
 private partial def answer (msg : MessageData) (ctx : PPContext) : BaseIO (Option Expr) := do
@@ -63,9 +64,10 @@ where
       return none
     | _ => return none
 
-/-- The searches profiled, in milliseconds. A build searches again in every theorem's proof, so a
-    search this short pays for a shortcut when enough theorems repeat it. -/
-def searchFloor : Nat := 5
+/-- The searches profiled, in raw heartbeats: about 5 ms of elaboration. A build searches again in
+    every theorem's proof, so a search this short pays for a shortcut when enough theorems repeat
+    it. Heartbeats, unlike milliseconds, do not depend on what else the machine is doing. -/
+def searchFloor : Nat := 150000
 
 /-- Find timed successful searches and their direct result messages. -/
 private partial def searches (msg : MessageData) (ctx : PPContext) (acc : Array Search) :
@@ -78,13 +80,13 @@ private partial def searches (msg : MessageData) (ctx : PPContext) (acc : Array 
   | .tagged _ m | .nest _ m | .group m => searches m ctx acc
   | .compose a b => searches b ctx (← searches a ctx acc)
   | .trace data msg children =>
-    let ms := (data.stopTime - data.startTime) * 1000
+    let cost := data.stopTime - data.startTime
     let mut acc := acc
-    if data.cls == `Meta.synthInstance && ms ≥ searchFloor.toFloat && (data.result? matches some .success) then
+    if data.cls == `Meta.synthInstance && cost ≥ searchFloor.toFloat && (data.result? matches some .success) then
       if let #[type] ← expressions msg ctx then
         for child in children.reverse do
           if let some value ← answer child ctx then
-            acc := acc.push { type, value, ctx, ms }
+            acc := acc.push { type, value, ctx, cost }
             break
     children.foldlM (fun acc m => searches m ctx acc) acc
   | _ => return acc
@@ -164,7 +166,7 @@ def scan (groups : Groups) (index : Nat) (cmd : Syntax) (ctx : Command.Context)
     (before : Command.State) : IO Groups := do
   let opts := before.scopes.head!.opts
   let opts := trace.profiler.threshold.set (opts.setBool `trace.profiler true) searchFloor
-    |>.setBool `trace.profiler.useHeartbeats false |>.setBool `trace.profiler.serve false
+    |>.setBool `trace.profiler.useHeartbeats true |>.setBool `trace.profiler.serve false
     |>.erase `trace.profiler.output |>.setBool `trace.Meta.synthInstance true
   let opts := [`apply, `instances, `tryResolve, `answer, `resume].foldl
     (fun opts n => opts.setBool (`trace.Meta.synthInstance ++ n) false) opts
@@ -191,13 +193,13 @@ def scan (groups : Groups) (index : Nat) (cmd : Syntax) (ctx : Command.Context)
       groups := groups.alter k fun
         | some g => some { g with
             sites := match g.sites.back? with
-              | some (i, ms) => if i == index then g.sites.set! (g.sites.size - 1) (i, ms + search.ms)
-                  else g.sites.push (index, search.ms)
-              | none => #[(index, search.ms)]
-            total := g.total + search.ms
-            peak := max g.peak search.ms }
-        | none => some { type, value, first := index, sites := #[(index, search.ms)], total := search.ms
-                         peak := search.ms }
+              | some (i, c) => if i == index then g.sites.set! (g.sites.size - 1) (i, c + search.cost)
+                  else g.sites.push (index, search.cost)
+              | none => #[(index, search.cost)]
+            total := g.total + search.cost
+            peak := max g.peak search.cost }
+        | none => some { type, value, first := index, sites := #[(index, search.cost)], total := search.cost
+                         peak := search.cost }
   return groups
 
 private structure Shortcut where
@@ -271,8 +273,8 @@ private def prepare (g : Group) (first : Propose.Record) (before : Command.State
   let display := (← render g first .compact).map (·.2.1)
   -- A shortcut that takes longer to elaborate than the searches it replaces saves nothing. A
   -- printing that does not elaborate can otherwise run to the module's own limit: on a Riemann
-  -- module, minutes for searches of 100 ms. Elaboration runs at about 30 heartbeats a millisecond.
-  let budget := max 2000 (60 * g.total.toUInt64.toNat)
+  -- module, minutes for searches of 100 ms. The budget is in thousands of raw heartbeats.
+  let budget := max 2000 (2 * g.total.toUInt64.toNat / 1000)
   for printing in [Printing.compact, .typed, .analyzed, .explicit] do
     let some (sig, problem, answer) ← render g first printing
       | if debug then IO.eprintln s!"shortcut at command {g.first}: unable to print its type"
@@ -394,13 +396,13 @@ def edit (input : String) (records : Array Propose.Record) (groups : Groups) (mi
   let debug ← debugging "shortcut"
   let candidates := groups.valuesArray.filter fun g =>
     -- A spelled-out answer saves even a single search.
-    g.total ≥ 50 &&
+    g.total ≥ (10 * searchFloor).toFloat &&
       g.sites.any (fun (i, _) => records[i]?.any (targeted ·.cmd))
   let candidates := candidates.qsort fun a b => a.total > b.total || (a.total == b.total && a.first < b.first)
   if debug then
     IO.eprintln s!"shortcut: {groups.size} measured problems, {candidates.size} candidates"
     for g in groups.valuesArray do
-      IO.eprintln s!"shortcut problem at command {g.first}: {g.sites.size} sites, {g.total.toUInt64} ms in all, {g.peak.toUInt64} ms at most"
+      IO.eprintln s!"shortcut problem at command {g.first}: {g.sites.size} sites, {g.total.toUInt64 / 1000} heartbeats in all, {g.peak.toUInt64 / 1000} at most"
   if candidates.isEmpty then return none
   let baselines ← IO.mkRef {}
   let together ← attempt input records candidates baselines minSaving debug

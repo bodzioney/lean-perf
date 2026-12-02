@@ -605,7 +605,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           if m.severity == .error && res.errors.size < 5 && !parseOnly then
             res := { res with errors := res.errors.push s!"{m.pos.line}:{m.pos.column + 1}: {← m.data.toString}" }
       else
-        if shortcut && ms ≥ 2 * ShortcutInstance.searchFloor then
+        if shortcut && spent ≥ 2 * ShortcutInstance.searchFloor then
           instanceProblems ← timed "shortcutInstance scan" (ShortcutInstance.scan instanceProblems (records.size - 1) cmd ctx before)
         let el : Elaborated := { input, map := ictx.fileMap, fileName, cmd, pctx, ctx, before, after, spent
                                  trees := after.infoState.trees.toArray.map (Replay.withEnv before.env) }
