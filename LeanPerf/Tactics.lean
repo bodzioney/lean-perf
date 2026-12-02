@@ -458,6 +458,22 @@ private def overrideEdits (on : String → Bool) (e : Elaborated) : IO (Array Ed
                               range := ⟨commentAbove input map p, q⟩, newText := "" }
   return out
 
+/-- A fingerprint of what a command's lints see: its text, its scope, the statements of the
+    module's constants declared before it and the text of the commands before it that run in order
+    (`ordered`). Edits keep every statement, so a command whose lints proposed nothing keeps its
+    fingerprint, and proposes nothing again, until it or one of these changes; a later round of
+    `--golf` skips it. Proofs of earlier theorems are left out, since no lint reads them. -/
+def cleanKey (input : String) (cmd : Syntax) (before : Command.State) (ordered : UInt64) : UInt64 := Id.run do
+  let text := match cmd.getRange? (canonicalOnly := true) with
+    | some r => String.Pos.Raw.extract input r.start r.stop
+    | none => toString cmd
+  let scope := before.scopes.head!
+  let mut statements : UInt64 := 0
+  for (n, info) in before.env.constants.map₂.toList do
+    unless n.isInternalDetail do statements := statements + mixHash (hash n) (hash info.type)
+  return hash (text, ordered, statements, scope.currNamespace, toString scope.openDecls,
+    scope.varDecls.map toString, toString scope.opts)
+
 structure Result where
   /-- Edits with byte ranges of the module's text. -/
   edits : Array Edit := #[]
@@ -474,6 +490,8 @@ structure Result where
   mainThread : Nat := 0
   /-- The declaration whose proof ends a build, with its line, when one does. -/
   bound : Option (String × Nat) := none
+  /-- The fingerprints (`cleanKey`) of the commands whose lints proposed nothing. -/
+  clean : Array UInt64 := #[]
   /-- Its most expensive commands: the first line, the line number, raw heartbeats and milliseconds of
       elaboration, which include the kernel's check. -/
   costly : Array (String × Nat × Nat × Nat) := #[]
@@ -488,8 +506,8 @@ structure Result where
 def analyze (env : Environment) (main : Name) (fileName input : String) (opts : Options)
     (enabled : String → Bool) (minSaving : Nat := 1000) (shorter := false) (bytes := false)
     (compression : Option ProofCompression.Index := none) (instances : Option (Name → Bool) := none)
-    (proposer : Option String := none) (external : Array String := #[]) (only : Array String := #[]) :
-    IO Result := do
+    (proposer : Option String := none) (external : Array String := #[]) (only : Array String := #[])
+    (clean : Std.HashSet UInt64 := {}) : IO Result := do
   let ictx := Parser.mkInputContext input fileName
   let (_, ps0, _) ← Parser.parseHeader ictx
   let mut s := Command.mkState (env.setMainModule main) {} opts
@@ -502,6 +520,10 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
   -- Each command's cost, and whether a build proves it in a task of its own.
   let mut timeline : Array (Bool × Nat) := #[]
   let mut timelineLabels : Array (String × Nat) := #[]
+  -- What the commands so far that run in order said: with the statements of the module's
+  -- constants, it is what a later command's lints can see of them.
+  let mut ordered : UInt64 := 7
+  let mut skipped := 0
   let debugTimeline ← debugging "timeline"
   let lints := Lints.catalog.filter (enabled ·.name)
   -- With `only`, the lints and proposers work on those declarations, named as written or by a
@@ -586,7 +608,9 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           instanceProblems ← timed "shortcutInstance scan" (ShortcutInstance.scan instanceProblems (records.size - 1) cmd ctx before)
         let el : Elaborated := { input, map := ictx.fileMap, fileName, cmd, pctx, ctx, before, after, spent
                                  trees := after.infoState.trees.toArray.map (Replay.withEnv before.env) }
-        let tgt := targeted cmd
+        let key := cleanKey input cmd before ordered
+        if targeted cmd && clean.contains key then skipped := skipped + 1
+        let tgt := targeted cmd && !clean.contains key
         let mut mine ← if tgt then commandEdits enabled el minSaving bytes instances else pure #[]
         if repeated then repeatedGoals ← RepeatedGoal.scan el repeatedGoals
         -- `reuseProof` also offers the theorems of the module proved so far.
@@ -612,6 +636,10 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           let kept ← timed "combined check" (Combine.check input ictx.fileMap cmd pctx ctx before after (shorter := shorter) (trials := 15) mine)
           mine := kept.map (mine[·]!)
         res := { res with edits := res.edits ++ mine }
+        if tgt && mine.isEmpty then res := { res with clean := res.clean.push key }
+      unless provedAsync cmd do
+        if let some r := cmd.getRange? (canonicalOnly := true) then
+          ordered := mixHash ordered (hash (String.Pos.Raw.extract input r.start r.stop))
       s := { asBuilt cmd before after with infoState := { enabled := needInfo } }
   let (span, mainThread, last) := buildProfile timeline
   res := { res with span, mainThread, bound := last.bind (timelineLabels[·]?) }
@@ -723,6 +751,7 @@ def analyze (env : Environment) (main : Name) (fileName input : String) (opts : 
           rule := "rewrite", newText := t, range := rg
           message := s!"Lean accepts the proposer's rewrite after {n} round{if n == 1 then "" else "s"}{dropped}" } }
   if ← debugging "time" then
+    IO.eprintln s!"time {fileName}: {skipped} commands whose lints proposed nothing before"
     for (name, ms) in (← lintTimes.get).toArray.qsort (·.2 > ·.2) do
       IO.eprintln s!"time {fileName}: {name} {ms} ms"
   return res

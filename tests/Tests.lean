@@ -1189,6 +1189,22 @@ def buildCaching : IO Unit := withFixture fun r => do
   let o ← run #["--count", timed.toString] r (env := #[("LEANPERF_PAIR_MODEL", some ""), ("LEANPERF_DEBUG", some "time")])
   ok o; hasErr o ": elaboration "
 
+/-- A later run skips the commands whose lints proposed nothing, until they change: after the
+    first run removes a `have` from `cleanA`, the second lints only `cleanA`. -/
+def cleanCommands : IO Unit := withFixture fun r => do
+  let path := r / "Fixture" / "Clean.lean"
+  IO.FS.writeFile path ("theorem cleanA (n : Nat) : n = n := by\n  have h : 1 = 1 := rfl\n  rfl\n\n" ++
+    "theorem cleanB (n : Nat) : n + 0 = n := by simp\n\ntheorem cleanC (n : Nat) : 0 + n = n := by simp\n")
+  let env := #[("LEANPERF_PAIR_MODEL", some ""), ("LEANPERF_DEBUG", some "time")]
+  let flags := #["--compress", "--rules", "unusedHave", "--apply", path.toString]
+  let o ← run flags r (env := env)
+  ok o; hasErr o "unusedHave:"; hasErr o ": 0 commands whose lints proposed nothing before"
+  let o ← run flags r (env := env)
+  ok o; hasErr o ": 2 commands whose lints proposed nothing before"
+  -- Other rules are other settings.
+  let o ← run #["--compress", "--rules", "unusedHave,unneededStep", path.toString] r (env := env)
+  ok o; hasErr o ": 0 commands whose lints proposed nothing before"
+
 /-- A `Try this:` suggestion that Lean wrapped at its own width keeps parsing where it lands: after
     an inline `by`, its second line moves past the tactic block's column (issue #1). -/
 def wrappedSuggestions : IO Unit := withFixture fun r => do
@@ -1681,7 +1697,7 @@ def tests : List (String × IO Unit) := [
   ("unneeded seals", unneededSeals), ("tactic cache and dependency skeletons", tacticCache),
   ("parallel tactic replay", parallelReplays), ("arithmetic premise selection", arithmeticPremises),
   ("explicit arithmetic premises", explicitArithmeticPremises),
-  ("proof compression", proofCompression), ("repeated goals", repeatedGoals), ("shortcut instances", shortcutInstances), ("build caching", buildCaching),
+  ("proof compression", proofCompression), ("repeated goals", repeatedGoals), ("shortcut instances", shortcutInstances), ("build caching", buildCaching), ("clean commands", cleanCommands),
   ("maximum nonoverlapping savings", overlappingSavings), ("signature compression", signatureCompression),
   ("local relation chains", relationChains), ("prune unused local proofs", pruneHaves),
   ("search for an alternative proof", alternativeProof),

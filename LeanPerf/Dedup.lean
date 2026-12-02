@@ -866,6 +866,23 @@ private def cited : IO (Std.HashSet String) := do
   citedRef.set (some out)
   return out
 
+/-- Where LeanPerf keeps what it built and found: `LEANPERF_CACHE_DIR`, by default `.lake/leanperf`. -/
+private def cacheRoot : IO System.FilePath := do
+  return (← IO.getEnv "LEANPERF_CACHE_DIR").map System.FilePath.mk |>.getD ((← IO.currentDir) / ".lake" / "leanperf")
+
+/-- What the tactic lints read besides the module: the noise tolerance, and the proposers' settings
+    and tables. -/
+private def pairsKey : IO UInt64 := do
+  let vars := ["LEANPERF_TOLERANCE", "LEANPERF_PAIR_MODEL", "LEANPERF_PAIR_NEXT", "LEANPERF_PAIR_DICT", "LEANPERF_PAIR_TABLE",
+    "LEANPERF_PAIR_URL", "LEANPERF_PAIR_DICT_N", "LEANPERF_PAIR_DICT_MIN"]
+  let values : List (Option String) ← vars.mapM fun v => (IO.getEnv v : IO (Option String))
+  let speed ← IO.getEnv "LEANPERF_SPEED_DICT"
+  let files : List String := (values.filterMap id).filter (·.endsWith ".jsonl") ++
+    [← Dictionary.path false, ← Dictionary.path true]
+  let contents ← files.eraseDups.mapM fun (f : String) => do
+    if !f.isEmpty && (← System.FilePath.pathExists f) then return hash (← IO.FS.readFile f) else return (0 : UInt64)
+  return hash (values, speed, contents)
+
 private def lastComponent : Name → String
   | .str _ s => s
   | _ => ""
@@ -913,14 +930,35 @@ private def worker (context : IO.Ref (Option Context)) (dir : FilePath) (query :
       | _ => false
     let shorter := (req.getObjValAs? Bool "shorter").toOption.getD false
     let only := ((job.options.findSome? (·.dropPrefix? "--only=")).map fun v => (v.toString.splitOn ",").toArray).getD #[]
+    let citedNames ← if compress && enabled "unusedInstance" then some <$> cited else pure none
+    -- The commands whose lints proposed nothing under these settings, from earlier runs: a round
+    -- of `--golf` skips those that it did not change. The settings are those of the module's own
+    -- tactic report, without its source.
+    let app ← IO.appPath
+    let appStamp ← (do let m ← app.metadata; pure (hash (m.byteSize, m.modified.sec, m.modified.nsec)) : IO UInt64)
+    let settings := hash (job.mod, job.deps.map (·.dir.toString), job.options.filter (!·.startsWith "--only="),
+      Lean.githash, app.toString, appStamp, minSaving, compress, layout, proposer, shorter,
+      citedNames.map (·.toList.mergeSort (· ≤ ·)), ← pairsKey)
+    let cleanFile : Option FilePath := some ((← cacheRoot) / "clean" / s!"{settings}.txt")
+    let keepClean := (← IO.getEnv "LEANPERF_PAIR_LOG").isNone && (← IO.getEnv "LEANPERF_NO_CLEAN").isNone
+    let clean : Std.HashSet UInt64 ← match cleanFile, keepClean with
+      | some f, true =>
+        if ← f.pathExists then
+          pure (Std.HashSet.ofList ((← IO.FS.readFile f).splitOn "\n" |>.filterMap (·.toNat?) |>.map (·.toUInt64)))
+        else pure {}
+      | _, _ => pure {}
     let r ← Tactics.analyze base job.mod job.source.toString input opts on minSaving (shorter := shorter) (only := only)
       (bytes := shorter && !compress)
       (compression := compression) (proposer := proposer)
       (external := (req.getObjValAs? (Array String) "external").toOption.getD #[])
-      (instances := ← if compress && enabled "unusedInstance" then do
-          let names ← cited
-          pure (some fun n => names.contains (lastComponent n))
-        else pure none)
+      (instances := citedNames.map fun names n => names.contains (lastComponent n))
+      (clean := clean)
+    if let (some f, true) := (cleanFile, keepClean) then
+      let fresh := r.clean.filter (!clean.contains ·)
+      unless fresh.isEmpty do
+        if let some d := f.parent then IO.FS.createDirAll d
+        let h ← IO.FS.Handle.mk f .append
+        h.putStr (String.join (fresh.toList.map (s!"{·}\n")))
     let map := FileMap.ofString input
     let findings := r.edits.map fun e =>
       let range := map.utf8RangeToLspRange e.range
@@ -1064,16 +1102,7 @@ private unsafe def answer (slot : Build.Slot) (w : Workspace) (m : Name) (req : 
   let propose := (req.getObjValAs? String "propose").toOption.getD ""
   -- Tactic reports and their workers depend on the proposer and the rules and tables it reads.
   -- Use the same worker key for the report and its follow-up check.
-  let pairs ← if !tactics && !checking then pure "" else do
-    let vars := ["LEANPERF_TOLERANCE", "LEANPERF_PAIR_MODEL", "LEANPERF_PAIR_NEXT", "LEANPERF_PAIR_DICT", "LEANPERF_PAIR_TABLE",
-      "LEANPERF_PAIR_URL", "LEANPERF_PAIR_DICT_N", "LEANPERF_PAIR_DICT_MIN"]
-    let values : List (Option String) ← vars.mapM fun v => (IO.getEnv v : IO (Option String))
-    let speed ← IO.getEnv "LEANPERF_SPEED_DICT"
-    let files : List String := (values.filterMap id).filter (·.endsWith ".jsonl") ++
-      [← Dictionary.path false, ← Dictionary.path true]
-    let contents ← files.eraseDups.mapM fun (f : String) => do
-      if !f.isEmpty && (← System.FilePath.pathExists f) then return hash (← IO.FS.readFile f) else return (0 : UInt64)
-    pure s!"-pairs{hash (values, speed, contents)}"
+  let pairs ← if !tactics && !checking then pure "" else do pure s!"-pairs{← pairsKey}"
   let tacticReport := w.cache / "tactics" /
     s!"{job.dir.fileName.get!}-{minSaving}-{shorter}-{compress}{if layout then "-layout" else ""}{if propose.isEmpty then "" else s!"-propose{hash propose}"}{pairs}.json"
   let cacheTactics := tactics && !checking && saved && (← IO.getEnv "LEANPERF_PAIR_LOG").isNone
@@ -1179,8 +1208,7 @@ Run from the target Lake project. Reports checked proof terms and their location
   let propose := rest.findSome? fun a => (a.dropPrefix? "--propose=").map (·.toString)
   let tactics := compress || layout || propose.isSome || rest.contains "--tactics"
   let mut minSaving := 1000
-  let cache : System.FilePath := (← IO.getEnv "LEANPERF_CACHE_DIR").map System.FilePath.mk
-    |>.getD ((← IO.currentDir) / ".lake" / "leanperf")
+  let cache ← cacheRoot
   let mut options := defaults
   let mut files : Array System.FilePath := #[]
   let mut workers := (← IO.getEnv "LEANPERF_JOBS").getD "2"
